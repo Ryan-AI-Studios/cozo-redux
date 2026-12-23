@@ -10,7 +10,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # The runner image and the toolchain are pinned, so that CI only changes when this file does.
-# Newer ones do not build this repository yet: see D-CI-01 and D-CI-02 in docs/deferred.md.
+# Ubuntu 26.04 does not build RocksDB yet: see D-CI-01 in docs/deferred.md.
 jobs:
   # ── Stage 1: lint & format ────────────────────────────────────────────────
   lint:
@@ -21,7 +21,7 @@ jobs:
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
@@ -48,7 +48,7 @@ jobs:
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: Swatinem/rust-cache@v2
 
@@ -71,7 +71,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Build and inspect as a git dependency
         run: scripts/check-downstream.sh
@@ -86,7 +86,7 @@ jobs:
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: Swatinem/rust-cache@v2
 

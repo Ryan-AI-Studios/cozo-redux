@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::Arc;
 
 use crate::data::program::ReturnMutation;
-use miette::{bail, Result};
+use miette::Result;
 
 use crate::data::tuple::TupleT;
 use crate::data::value::DataValue;

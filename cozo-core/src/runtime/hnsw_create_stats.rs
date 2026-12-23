@@ -136,6 +136,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Whether this thread should reset/dump create stats around `::hnsw create`.
 /// In tests, only the stats-owner thread may reset global counters.
+#[allow(clippy::needless_bool)] // The lint does not see the `cfg(test)` branch.
 pub(crate) fn should_instrument_create() -> bool {
     if !enabled() {
         return false;
@@ -158,6 +159,7 @@ pub(crate) fn reset() {
 }
 
 /// Cached flag. Hot paths must use this instead of `getenv`.
+#[allow(clippy::needless_bool)] // The lint does not see the `cfg(test)` branch.
 pub(crate) fn is_active() -> bool {
     if !ACTIVE.load(Ordering::Relaxed) {
         return false;
