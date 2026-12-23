@@ -27,6 +27,7 @@ Engine file for 021–029: `cozo-core/src/runtime/hnsw.rs`. Create path: `create
 | Item | Notes |
 | :--- | :--- |
 | Post-Codex remediations | Landed on `main` (`128012d4`): fjall feature/API rename, pyo3, vendor graph. Working tree is clean. Not a new track. |
+| Ledgerful handoff (2026-12-23) | Not a track. Vendored crates are path deps (`scripts/check-downstream.sh` + CI job `downstream`); SQLite 5 s busy wait + `begin immediate`; relation ids re-read when creating a relation; `:timeout` threads end with the query; `timezone` feature. |
 | Track 012 PQ gaps | In-tree: `::hnsw train_pq`, encode, approx L2, exact re-rank, L2 `train_pq` guard, centroid `1..=256`. Construction-PQ **killed**. Convert won’t-do. D-012-01 remains open (cosine ADC). |
 
 ## Completed Tracks
@@ -61,4 +62,4 @@ Engine file for 021–029: `cozo-core/src/runtime/hnsw.rs`. Create path: `create
 | **001** | Infrastructure & Security Patches (`lz4_flex`, `tokio`) — *partial: patch not transitive* |  |
 
 ---
-*Updated: 2026-09-03*
+*Updated: 2026-12-23*
