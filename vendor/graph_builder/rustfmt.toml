@@ -1,0 +1,2 @@
+# Vendored: keep the upstream formatting so that diffs against upstream stay readable.
+disable_all_formatting = true

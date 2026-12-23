@@ -40,6 +40,7 @@ features = ["derive"]
 optional = true
 
 [dependencies.graph_builder]
+path = "../graph_builder"
 version = "^0.4.0"
 
 [dependencies.log]
@@ -63,6 +64,7 @@ optional = true
 version = "0.9.3"
 
 [dev-dependencies.graph_builder]
+path = "../graph_builder"
 version = "^0.4.0"
 features = ["gdl"]
 

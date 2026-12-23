@@ -2333,17 +2333,26 @@ pub(crate) fn op_format_timestamp(args: &[DataValue]) -> Result<DataValue> {
             let tz_s = tz_v.get_str().ok_or_else(|| {
                 miette!("'format_timestamp' timezone specification requires a string")
             })?;
-            let tz = chrono_tz::Tz::from_str(tz_s)
-                .map_err(|_| miette!("bad timezone specification: {}", tz_s))?;
-            let dt_tz = dt.with_timezone(&tz);
-            let s = SmartString::from(dt_tz.to_rfc3339());
-            Ok(DataValue::Str(s))
+            format_in_timezone(dt, tz_s)
         }
         None => {
             let s = SmartString::from(dt.to_rfc3339());
             Ok(DataValue::Str(s))
         }
     }
+}
+
+#[cfg(feature = "timezone")]
+fn format_in_timezone(dt: DateTime<Utc>, tz_s: &str) -> Result<DataValue> {
+    let tz = chrono_tz::Tz::from_str(tz_s)
+        .map_err(|_| miette!("bad timezone specification: {}", tz_s))?;
+    let dt_tz = dt.with_timezone(&tz);
+    Ok(DataValue::Str(SmartString::from(dt_tz.to_rfc3339())))
+}
+
+#[cfg(not(feature = "timezone"))]
+fn format_in_timezone(_dt: DateTime<Utc>, tz_s: &str) -> Result<DataValue> {
+    bail!("cannot format in timezone '{tz_s}': requires the 'timezone' feature to be enabled")
 }
 
 define_op!(OP_PARSE_TIMESTAMP, 1, false);

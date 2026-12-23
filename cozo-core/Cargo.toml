@@ -15,7 +15,7 @@ exclude = [
 [features]
 #! # Features
 
-default = ["compact"]
+default = ["compact", "timezone"]
 ## Enables the `minimal`, `requests` and `graph-algo` features.
 compact = ["minimal", "requests", "graph-algo", "rayon"]
 ## Enables the `minimal`, `requests` and `graph-algo` features in single threaded mode.
@@ -40,6 +40,9 @@ storage-new-rocksdb = ["dep:rocksdb"]
 graph-algo = ["graph"]
 ## Allows the utilities to make web requests to fetch data.
 requests = ["dep:minreq"]
+## Lets `format_timestamp` take a named timezone as its second argument.
+## Without it, passing a timezone is an error. Everything else is unaffected.
+timezone = ["dep:chrono-tz"]
 ## Uses jemalloc as the global allocator, can make a difference in performance.
 jemalloc = ["dep:tikv-jemallocator-global", "cozorocks?/jemalloc"]
 ## Enables io-uring option for the RocksDB storage
@@ -103,7 +106,7 @@ rmp-serde = "1.2.0"
 rmpv = "1.0.2"
 base64 = "0.22.0"
 chrono = "0.4.38"
-chrono-tz = "0.9.0"
+chrono-tz = { version = "0.9.0", optional = true }
 priority-queue = "1.4.0"
 ordered-float = "4.2.0"
 byteorder = "1.5.0"
@@ -123,12 +126,12 @@ minreq = { version = "3.0.0-rc.1", features = ["https-rustls"], optional = true 
 cozorocks = { path = "../cozorocks", version = "0.1.7", optional = true }
 rocksdb = { version = "0.22.0", optional = true }
 fjall = { version = "3", optional = true }
-tikv-client = { version = "0.4.0", optional = true }
+tikv-client = { path = "../vendor/tikv-client", version = "0.4.0", optional = true }
 tokio = { version = "1.37.0", optional = true }
 sqlite = { version = "0.36.0", optional = true }
 sqlite3-src = { version = "0.6.1", optional = true }
 js-sys = { version = "0.3.60", optional = true }
-graph = { version = "0.3.1", optional = true }
+graph = { path = "../vendor/graph", version = "0.3.1", optional = true }
 crossbeam = "0.8.4"
 ndarray = { version = "0.15.6", features = ["serde"] }
 sha2 = "0.10.8"
@@ -140,7 +143,7 @@ jieba-rs = { version = "0.9.0", default-features = false }
 miniz_oxide = "0.8.9"
 aho-corasick = "1.1.3"
 rust-stemmers = "1.2.0"
-fast2s = "0.3.1"
+fast2s = { path = "../vendor/fast2s", version = "0.3.1" }
 swapvec = { path = "../vendor/swapvec" }
 web-time = "1.1.0"
 parking_lot = "0.12"

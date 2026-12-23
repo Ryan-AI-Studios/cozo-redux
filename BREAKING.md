@@ -2,6 +2,11 @@
 
 This document tracks breaking changes and migration requirements for users of the CozoDB-redux fork.
 
+## Unreleased
+
+* **`default-features = false` drops named timezones.** `format_timestamp(ts, 'Asia/Tokyo')` returns an error unless the new `timezone` feature is enabled. It is on by default, and in `cozo-bin` and all language bindings. `format_timestamp(ts)` is unaffected.
+* **SQLite write transactions lock at the start.** With several processes on one file, a write transaction (including a multi-statement one that only reads so far) now blocks other writers from its first moment, not from its first write. Conflicts wait up to five seconds before returning `database is locked`.
+
 ## v0.8.2-redux — no new storage break
 
 Tracks **021–029** do **not** change on-disk layout, CozoScript `::hnsw create` syntax, or the embeddable `Db` / `DbInstance` API in a way that requires a data migration.

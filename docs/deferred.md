@@ -33,3 +33,12 @@ Med/high never belong here — they block the owning track.
 ## Hygiene (not a track)
 
 None open. D-HYG-01 (uncommitted post-Codex remediations) closed when those changes landed on `main`.
+
+## From the Ledgerful handoff (2026-12-23)
+
+| ID | Severity | Item | Notes | Owner |
+|---|---|---|---|---|
+| D-CI-01 | low | RocksDB does not compile on Ubuntu 26.04 | Its headers use `uint64_t` without `<cstdint>`, in both `cozorocks/rocksdb` and `librocksdb-sys` 0.16. CI is pinned to `ubuntu-24.04`. Needs newer RocksDB versions. The SQLite backend is unaffected. | future |
+| D-CI-02 | low | `clippy -D warnings` fails on Rust 1.99+ | `bail!` from miette 5 used as an expression triggers `semicolon_in_expressions_from_non_local_macros`, which will become a hard error in some future Rust. CI is pinned to 1.95.0. miette 5 is part of the public API, and Ledgerful depends on it. | future |
+| D-DEP-01 | low | `cargo audit` findings in this repository's own `Cargo.lock` | `crossbeam-epoch` 0.9.18 (RUSTSEC-2026-0204) and `serde_json` 1.0.150 (RUSTSEC-2026-0649, -0650, -0659), among others. Downstream users resolve their own versions. Run `cargo update` for these. | future |
+| D-DEP-02 | low | `memmap2` 0.5.10 (RUSTSEC-2026-0186) reaches downstream | Through vendored `graph_builder`. | future |

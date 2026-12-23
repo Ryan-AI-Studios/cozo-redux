@@ -42,8 +42,10 @@ version = "0.14"
 
 [dependencies.postcard]
 version = "1.0"
+default-features = false
 features = ["alloc"]
 
 [build-dependencies.postcard]
 version = "1.0"
+default-features = false
 features = ["alloc"]

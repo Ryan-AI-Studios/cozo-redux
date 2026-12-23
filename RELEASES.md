@@ -1,5 +1,28 @@
 # CozoDB-redux Release Notes
 
+## Unreleased
+
+No on-disk format change, no CozoScript change.
+
+### Dependencies
+
+* **Vendored crates now reach downstream users.** `graph`, `graph_builder`, `fast2s` and `tikv-client` are path dependencies instead of `[patch.crates-io]` entries, which Cargo ignores for dependents. A git dependency on `cozo` no longer pulls in `fxhash` (RUSTSEC-2025-0057) or `bincode` (RUSTSEC-2025-0141), and works with rayon 1.11.
+* `swapvec` and `fast2s` use `postcard` without its default features, which removes `heapless` and `atomic-polyfill` (RUSTSEC-2023-0089).
+* `chrono-tz` (RUSTSEC-2026-0555, RUSTSEC-2026-0559) is behind the new default feature `timezone`. See [BREAKING.md](BREAKING.md) if you set `default-features = false`.
+* CI builds a crate outside the workspace against each commit (`scripts/check-downstream.sh`).
+
+### SQLite
+
+* **Waits for a busy database.** When another process holds a conflicting lock, operations wait up to five seconds before failing with `database is locked`. This covers brief overlaps, not a writer that holds the lock for minutes, such as a large `::hnsw create`.
+* Write transactions take the write lock when they start (`begin immediate`), because SQLite does not wait when a transaction that has already read needs to start writing.
+* Opening an existing database only reads, so it does not wait for another process's write transaction.
+* A locked database returns an error where it could panic: on open, when starting a read, and in range deletes.
+
+### Fixed
+
+* **Two processes creating relations in one SQLite file could give both relations the same internal id**, which mixed their rows. The last id is now re-read inside the write transaction that creates a relation.
+* The timer thread of a query with `:timeout` ends with the query instead of sleeping for the full timeout.
+
 ## v0.8.2-redux
 
 HNSW create/search spikes **021–029**. No on-disk format change. Ledgerful `::hnsw create { dim, dtype: F32, fields, distance: L2, m, ef_construction }` is unchanged.

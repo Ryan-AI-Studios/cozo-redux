@@ -12,6 +12,15 @@ members = [
     "cozo-lib-nodejs",
     "cozo-core-examples",
 ]
+# Vendored forks are path dependencies, not `[patch.crates-io]` entries: Cargo ignores a
+# dependency's patches, so a patch here would never reach downstream users of `cozo`.
+# Excluded so that path dependencies do not become workspace members.
+exclude = [
+    "vendor/fast2s",
+    "vendor/graph",
+    "vendor/graph_builder",
+    "vendor/tikv-client",
+]
 
 [profile.bench]
 lto = true
@@ -19,9 +28,3 @@ debug = true
 
 [profile.dev.package."cozorocks"]
 opt-level = 3
-
-[patch.crates-io]
-fast2s = { path = "vendor/fast2s" }
-graph = { path = "vendor/graph" }
-graph_builder = { path = "vendor/graph_builder" }
-tikv-client = { path = "vendor/tikv-client" }

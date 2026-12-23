@@ -614,6 +614,12 @@ impl<'a> SessionTx<'a> {
         let last_id = if is_temp {
             self.temp_store_id.fetch_add(1, Ordering::Relaxed) as u64
         } else {
+            // Another process may have created relations since this instance loaded its counter.
+            // An id must never be reused: it would make two relations share their rows.
+            if let Some(persisted) = self.load_last_relation_id()? {
+                self.relation_store_id
+                    .fetch_max(persisted.0, Ordering::SeqCst);
+            }
             self.relation_store_id.fetch_add(1, Ordering::SeqCst)
         };
         let meta = RelationHandle {

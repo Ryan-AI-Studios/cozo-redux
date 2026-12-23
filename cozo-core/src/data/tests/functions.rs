@@ -1417,6 +1417,15 @@ fn test_now() {
 }
 
 #[test]
+fn test_format_timestamp_timezone() {
+    let res = op_format_timestamp(&[DataValue::from(0), DataValue::from("Asia/Tokyo")]);
+    #[cfg(feature = "timezone")]
+    assert_eq!(res.unwrap(), DataValue::from("1970-01-01T09:00:00+09:00"));
+    #[cfg(not(feature = "timezone"))]
+    assert!(res.unwrap_err().to_string().contains("'timezone' feature"));
+}
+
+#[test]
 fn test_to_bool() {
     assert_eq!(
         op_to_bool(&[DataValue::Null]).unwrap(),
