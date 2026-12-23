@@ -27,7 +27,7 @@ edition = "2021"
 
 [dependencies]
 cozo = { git = "$url", rev = "$rev", default-features = false, features = ["storage-sqlite", "graph-algo", "rayon"] }
-rayon = "1.11"
+rayon = "1.12"
 
 [workspace]
 EOF
@@ -73,4 +73,11 @@ for crate in graph graph_builder fast2s swapvec; do
     failed=1
   fi
 done
+# RUSTSEC-2026-0186
+if grep -A1 '^name = "memmap2"$' Cargo.lock | grep -q '^version = "0\.[0-8]\.'; then
+  echo "FAIL: downstream users of cozo still get a memmap2 older than 0.9" >&2
+  failed=1
+else
+  echo "ok: no memmap2 older than 0.9"
+fi
 exit "$failed"
