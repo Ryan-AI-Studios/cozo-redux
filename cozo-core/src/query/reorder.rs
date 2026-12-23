@@ -12,7 +12,10 @@ use std::mem;
 use miette::{Diagnostic, Result};
 use thiserror::Error;
 
+use crate::data::expr::Expr;
 use crate::data::program::{NormalFormAtom, NormalFormInlineRule};
+use crate::data::symb::Symbol;
+use crate::data::value::DataValue;
 use crate::parse::SourceSpan;
 
 #[derive(Diagnostic, Debug, Error)]
@@ -30,6 +33,59 @@ pub(crate) struct UnsafeNegation(#[label] pub(crate) SourceSpan);
 #[diagnostic(code(eval::unbound_variable))]
 pub(crate) struct UnboundVariable(#[label] pub(crate) SourceSpan);
 
+/// Move `x = 'constant'` in front of the stored relation that has `x` as its first column. The
+/// relation is then read from that key on, and not as a whole with the condition as a filter.
+///
+/// Only for strings: `=` holds for the numbers `1` and `1.0`, which are different keys.
+fn bind_leading_keys_first(mut body: Vec<NormalFormAtom>) -> Vec<NormalFormAtom> {
+    let mut seen: BTreeSet<Symbol> = BTreeSet::new();
+    let mut i = 0;
+    while i < body.len() {
+        match &body[i] {
+            NormalFormAtom::Relation(v) => {
+                let args = v.args.clone();
+                let constant = args
+                    .first()
+                    .filter(|a| !seen.contains(a))
+                    .and_then(|first| {
+                        body[i + 1..].iter().position(|atom| match atom {
+                            NormalFormAtom::Unification(u) => {
+                                u.binding == *first
+                                    && !u.one_many_unif
+                                    && matches!(
+                                        u.expr,
+                                        Expr::Const {
+                                            val: DataValue::Str(_),
+                                            ..
+                                        }
+                                    )
+                            }
+                            _ => false,
+                        })
+                    });
+                if let Some(offset) = constant {
+                    let unification = body.remove(i + 1 + offset);
+                    body.insert(i, unification);
+                    i += 1;
+                }
+                seen.extend(args);
+            }
+            NormalFormAtom::Rule(r) => seen.extend(r.args.iter().cloned()),
+            NormalFormAtom::Unification(u) => {
+                seen.insert(u.binding.clone());
+            }
+            NormalFormAtom::HnswSearch(s) => seen.extend(s.all_bindings().cloned()),
+            NormalFormAtom::FtsSearch(s) => seen.extend(s.all_bindings().cloned()),
+            NormalFormAtom::LshSearch(s) => seen.extend(s.all_bindings().cloned()),
+            NormalFormAtom::NegatedRule(_)
+            | NormalFormAtom::NegatedRelation(_)
+            | NormalFormAtom::Predicate(_) => {}
+        }
+        i += 1;
+    }
+    body
+}
+
 impl NormalFormInlineRule {
     pub(crate) fn convert_to_well_ordered_rule(self) -> Result<Self> {
         let mut seen_variables = BTreeSet::default();
@@ -37,7 +93,7 @@ impl NormalFormInlineRule {
         let mut pending = vec![];
 
         // first round: collect all unifications that are completely bounded
-        for atom in self.body {
+        for atom in bind_leading_keys_first(self.body) {
             match atom {
                 NormalFormAtom::Unification(u) => {
                     if u.is_const() {

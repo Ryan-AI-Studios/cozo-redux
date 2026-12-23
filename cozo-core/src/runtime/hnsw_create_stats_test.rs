@@ -75,10 +75,6 @@ fn hnsw_create_stats_smoke() {
             snap.dist_ns > 0 || snap.dist_batches > 0,
             "expected distance work during create, got {snap:?}"
         );
-        assert!(
-            snap.cache_instances > 0,
-            "expected VectorCache instances on the hnsw_put path, got {snap:?}"
-        );
     });
 }
 
@@ -103,7 +99,6 @@ fn hnsw_create_baseline_14k() {
         maybe_write_snapshot(&ef100, "ef100.json");
 
         assert!(ef50.put_count > 0 && ef100.put_count > 0);
-        assert!(ef50.cache_instances > 0 && ef100.cache_instances > 0);
         assert!(
             ef50.dist_ns > 0
                 || ef50.dist_batches > 0

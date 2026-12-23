@@ -21,7 +21,7 @@ Med/high never belong here — they block the owning track.
 
 | ID | Severity | Item | Notes | Owner |
 |---|---|---|---|---|
-| D-021-01 | low | Graph/heaps remainder is 54.6% of create at ef100 14k×768 SQLite Windows | After **023**, ensure_key is 0.58%; graph/heaps is **82.5%** of the shorter create (~623 s, similar absolute). Neighbor walk, heaps, key encode, shrink. No 022–028 spike owns it. | future (not 022–028) |
+| D-021-01 | — | Graph/heaps remainder of `::hnsw create` (82.5% after **023**) | **Closed.** **030** builds the graph in memory with dense ids: 346.8 s to 2.8 s on a real Ledgerful store. | **030** |
 | D-021-02 | low | `COZO_HNSW_CREATE_STATS` is process-global | Tests use a Drop guard plus `with_exclusive`. Default off in production. Isolation is test-only. | 021 residual |
 
 ## From Track 023 (HNSW prefetch)
@@ -33,6 +33,14 @@ Med/high never belong here — they block the owning track.
 ## Hygiene (not a track)
 
 None open. D-HYG-01 (uncommitted post-Codex remediations) closed when those changes landed on `main`.
+
+## From Track 030 (Ledgerful speed and accuracy)
+
+| ID | Severity | Item | Notes | Owner |
+|---|---|---|---|---|
+| D-030-01 | low | Row-at-a-time changes can leave a vector without a way in | 3 of 12,548 after 50 replaced rows. The exact search finds them anyway; the link search (large or filtered indexes) does not. `::hnsw create` links all of them. | future |
+| D-030-02 | low | A whole-relation read costs about 1.4 µs per row on SQLite | The table keeps keys in a separate index, so every row is two lookups. A `WITHOUT ROWID` table would avoid that but changes the on-disk format. | future |
+| D-030-03 | low | `x in [...]` and constants on later columns still read the whole relation | Only `=` with a string on the first column is moved forward. `*rel{col: $x}` with an `::index` on `col` is fast. | future |
 
 ## From the Ledgerful handoff (2026-12-23)
 

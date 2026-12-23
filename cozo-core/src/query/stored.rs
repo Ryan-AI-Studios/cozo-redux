@@ -311,8 +311,10 @@ impl<'a> SessionTx<'a> {
                         .to_vec()
                         .into();
                     extend_tuple_from_v(&mut tup, &existing)?;
-                    if has_indices && extracted.as_slice() != tup.as_slice() {
-                        self.update_in_index(relation_store, &extracted, &tup)?;
+                    if extracted.as_slice() != tup.as_slice() {
+                        if has_indices {
+                            self.update_in_index(relation_store, &extracted, &tup)?;
+                        }
                         self.del_in_fts(relation_store, &mut stack, &fts_lsh_processors, &tup)?;
                         self.del_in_lsh(relation_store, &tup)?;
                     }

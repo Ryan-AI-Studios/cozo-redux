@@ -1622,6 +1622,8 @@ fn test_hnsw_in_loop_predicate_filter() {
             m: 8,
             ef_construction: 50,
             distance: L2,
+            # Keeps every row, and rules out the exact search.
+            filter: id >= 0,
         }
     "#,
     )
@@ -1996,4 +1998,66 @@ fn test_query_timeout_kills_running_query() {
     assert_eq!(err.code().unwrap().to_string(), "eval::killed");
     // the timeout belongs to that query only
     db.run_default("?[x] <- [[1]] :timeout 60").unwrap();
+}
+
+#[test]
+fn replacing_a_row_removes_its_old_words_from_the_text_index() {
+    let db = DbInstance::default();
+    let found = |word: &str| {
+        let script = format!("?[k] := ~notes:text{{k | query: '{word}', k: 10}}");
+        db.run_default(&script).unwrap().rows.len()
+    };
+    db.run_default(":create notes {k: Int => v: String}")
+        .unwrap();
+    db.run_default("::fts create notes:text {extractor: v, tokenizer: Simple}")
+        .unwrap();
+    db.run_default("?[k, v] <- [[1, 'alpha beta']] :put notes {k => v}")
+        .unwrap();
+    assert_eq!((found("alpha"), found("beta")), (1, 1));
+    db.run_default("?[k, v] <- [[1, 'beta gamma']] :put notes {k => v}")
+        .unwrap();
+    assert_eq!((found("alpha"), found("beta"), found("gamma")), (0, 1, 1));
+}
+
+#[test]
+fn constant_first_key_gives_the_same_rows_wherever_it_is_written() {
+    let db = DbInstance::default();
+    db.run_default(":create link {fr: String, to: String => w: Int}")
+        .unwrap();
+    db.run_default(
+        "?[fr, to, w] <- [['a', 'b', 1], ['a', 'c', 2], ['b', 'c', 3], ['c', 'a', 4]]
+        :put link {fr, to => w}",
+    )
+    .unwrap();
+    let rows = |body: &str| {
+        db.run_default(&format!("?[fr, to, w] := {body}"))
+            .unwrap()
+            .into_json()["rows"]
+            .clone()
+    };
+    let expected = rows("*link{fr, to, w}, fr == 'a'");
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    for body in [
+        "*link{fr, to, w}, fr = 'a'",
+        "fr = 'a', *link{fr, to, w}",
+        "*link{to, w, fr}, w > 0, fr = 'a'",
+    ] {
+        assert_eq!(rows(body), expected, "{body}");
+    }
+    // The constant is the second column here, and bound by another relation here.
+    assert_eq!(
+        rows("*link{fr, to, w}, to = 'c'"),
+        rows("*link{fr, to, w}, to == 'c'")
+    );
+    assert_eq!(
+        rows("*link{fr: x, to: fr}, *link{fr, to, w}, fr = 'c'"),
+        rows("*link{fr: x, to: fr}, *link{fr, to, w}, fr == 'c'")
+    );
+    // Reads the matching rows and not the whole relation.
+    let plan = db
+        .run_default("::explain {?[to] := *link{fr, to}, fr = 'a'}")
+        .unwrap()
+        .into_json()
+        .to_string();
+    assert!(plan.contains("stored_prefix_join"), "{plan}");
 }
