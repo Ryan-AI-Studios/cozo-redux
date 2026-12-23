@@ -98,20 +98,25 @@ impl<'a> SessionTx<'a> {
     }
 
     pub(crate) fn init_storage(&mut self) -> Result<RelationId> {
-        let tuple = vec![DataValue::Null];
-        let t_encoded = tuple.encode_as_key(RelationId::SYSTEM);
+        if let Some(id) = self.load_last_relation_id()? {
+            return Ok(id);
+        }
+        let t_encoded = vec![DataValue::Null].encode_as_key(RelationId::SYSTEM);
+        self.store_tx
+            .put(&storage_version_key(), &CURRENT_STORAGE_VERSION)?;
+        self.store_tx
+            .put(&t_encoded, &RelationId::new(0).raw_encode())?;
+        Ok(RelationId::SYSTEM)
+    }
+
+    /// Returns `None` if the storage has not been initialized. Only reads.
+    pub(crate) fn load_last_relation_id(&self) -> Result<Option<RelationId>> {
+        let t_encoded = vec![DataValue::Null].encode_as_key(RelationId::SYSTEM);
         let found = self.store_tx.get(&t_encoded, false)?;
-        let storage_version_key = storage_version_key();
         let ret = match found {
-            None => {
-                self.store_tx
-                    .put(&storage_version_key, &CURRENT_STORAGE_VERSION)?;
-                self.store_tx
-                    .put(&t_encoded, &RelationId::new(0).raw_encode())?;
-                RelationId::SYSTEM
-            }
+            None => None,
             Some(slice) => {
-                let version_found = self.store_tx.get(&storage_version_key, false)?;
+                let version_found = self.store_tx.get(&storage_version_key(), false)?;
                 match version_found {
                     None => {
                         bail!("Storage is used but un-versioned, probably created by an ancient version of Cozo.")
@@ -126,7 +131,7 @@ impl<'a> SessionTx<'a> {
                         }
                     }
                 }
-                RelationId::raw_decode(&slice)
+                Some(RelationId::raw_decode(&slice))
             }
         };
         Ok(ret)

@@ -1,5 +1,9 @@
 # Dependency Upgrade Notes
 
+> **Resolved.** Every vendored crate is now a path dependency, and `scripts/check-downstream.sh`
+> (also a CI job) verifies the result from outside the workspace. Do not reintroduce
+> `[patch.crates-io]` for a crate that `cozo` depends on. The rest of this file is history.
+
 ## Context
 
 **Ledgerful** (retired name: ChangeGuard) consumes this repository as a git dependency:

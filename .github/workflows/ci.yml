@@ -58,6 +58,22 @@ jobs:
       - name: Doc tests
         run: cargo test --doc --workspace
 
+  # A crate outside the workspace, because `[patch]` and other workspace-only settings
+  # hide problems from every other job.
+  downstream:
+    name: Downstream consumer
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and inspect as a git dependency
+        run: scripts/check-downstream.sh
+
   # ── Stage 3: release build (requires tests green) ─────────────────────────
   build:
     name: Build

@@ -1957,3 +1957,43 @@ fn test_hnsw_panic_repro() {
         ),
     }
 }
+
+#[test]
+fn test_query_timeout_thread_ends_with_query() {
+    use crate::runtime::db::Poison;
+    use std::sync::Arc;
+
+    let poison = Poison::default();
+    let timeout = poison.set_timeout(3600.).unwrap();
+    assert_eq!(Arc::strong_count(&poison.0), 2);
+    drop(timeout);
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&poison.0) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // cancelled, not fired
+    assert!(poison.check().is_ok());
+}
+
+#[test]
+fn test_query_timeout_kills_running_query() {
+    let db = DbInstance::default();
+    let start = std::time::Instant::now();
+    let err = db
+        .run_default(
+            r"
+            n[x] := x = 0
+            n[y] := n[x], y = x + 1, y < 1000000000
+            ?[count(x)] := n[x]
+            :timeout 0.3
+            ",
+        )
+        .unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(30));
+    // Ledgerful matches on both the message and the code.
+    assert_eq!(err.to_string(), "Running query is killed before completion");
+    assert_eq!(err.code().unwrap().to_string(), "eval::killed");
+    // the timeout belongs to that query only
+    db.run_default("?[x] <- [[1]] :timeout 60").unwrap();
+}

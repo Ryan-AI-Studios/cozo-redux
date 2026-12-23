@@ -6,6 +6,7 @@
  * You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,17 @@ use crate::runtime::relation::{decode_tuple_from_kv, extend_tuple_from_v};
 use crate::storage::{Storage, StoreTx};
 use crate::utils::swap_option_result;
 
+/// How long a connection waits for a lock held by another process (or by another `Db` on the
+/// same file) before the operation fails with "database is locked".
+const BUSY_TIMEOUT_MS: usize = 5_000;
+
+/// Every connection must be opened here, so that none is left without the busy timeout.
+fn open_connection(path: &Path) -> Result<ConnectionThreadSafe> {
+    let mut conn = Connection::open_thread_safe(path).into_diagnostic()?;
+    conn.set_busy_timeout(BUSY_TIMEOUT_MS).into_diagnostic()?;
+    Ok(conn)
+}
+
 /// The Sqlite storage engine
 #[derive(Clone)]
 pub struct SqliteStorage {
@@ -34,11 +46,14 @@ pub struct SqliteStorage {
 ///
 /// You must provide a disk-based path: `:memory:` is not OK.
 /// If you want a pure memory storage, use [`new_cozo_mem`](crate::new_cozo_mem).
+///
+/// If another process holds a conflicting lock on the file, operations wait for up to five
+/// seconds and then return an error.
 pub fn new_cozo_sqlite(path: impl AsRef<Path>) -> Result<crate::Db<SqliteStorage>> {
     if path.as_ref().to_str() == Some("") {
         bail!("empty path for sqlite storage")
     }
-    let conn = Connection::open_thread_safe(&path).into_diagnostic()?;
+    let conn = open_connection(path.as_ref())?;
     let query = r#"
         create table if not exists cozo
         (
@@ -46,7 +61,7 @@ pub fn new_cozo_sqlite(path: impl AsRef<Path>) -> Result<crate::Db<SqliteStorage
             v BLOB
         );
     "#;
-    let mut statement = conn.prepare(query).unwrap();
+    let mut statement = conn.prepare(query).into_diagnostic()?;
     while statement.next().into_diagnostic()? != State::Done {}
 
     let ret = crate::Db::new(SqliteStorage {
@@ -65,7 +80,7 @@ impl<'s> Storage<'s> for SqliteStorage {
     fn transact(&'s self, write: bool) -> Result<Self::Tx> {
         let conn = {
             match self.pool.lock().unwrap().pop() {
-                None => Connection::open_thread_safe(&self.name).into_diagnostic()?,
+                None => open_connection(&self.name)?,
                 Some(conn) => conn,
             }
         };
@@ -75,7 +90,10 @@ impl<'s> Storage<'s> for SqliteStorage {
             Left(self.lock.read().unwrap())
         };
         if write {
-            let mut stmt = conn.prepare("begin;").into_diagnostic()?;
+            // Take the write lock up front. With a deferred `begin`, a transaction that reads
+            // before it writes has to upgrade its lock, and SQLite fails such an upgrade
+            // at once instead of honouring the busy timeout.
+            let mut stmt = conn.prepare("begin immediate;").into_diagnostic()?;
             while stmt.next().into_diagnostic()? != State::Done {}
         }
         Ok(SqliteTx {
@@ -161,11 +179,21 @@ impl Drop for SqliteTx<'_> {
 }
 
 impl<'s> SqliteTx<'s> {
-    fn ensure_stmt(&self, idx: usize) {
+    fn prepare(&self, query: &str) -> Result<Statement<'_>> {
+        self.conn.as_ref().unwrap().prepare(query).into_diagnostic()
+    }
+
+    fn prepare_range(&self, query: &str, lower: &[u8], upper: &[u8]) -> Result<Statement<'_>> {
+        let mut statement = self.prepare(query)?;
+        statement.bind((1, lower)).into_diagnostic()?;
+        statement.bind((2, upper)).into_diagnostic()?;
+        Ok(statement)
+    }
+
+    fn ensure_stmt(&self, idx: usize) -> Result<()> {
         let mut stmt = self.stmts[idx].lock().unwrap();
         if stmt.is_none() {
-            let query = QUERIES[idx];
-            let prepared = self.conn.as_ref().unwrap().prepare(query).unwrap();
+            let prepared = self.prepare(QUERIES[idx])?;
 
             // Casting away the lifetime!
             // This is OK because we are abiding by the contract of the underlying C pointer,
@@ -176,17 +204,18 @@ impl<'s> SqliteTx<'s> {
 
             *stmt = Some(prepared)
         }
+        Ok(())
     }
 }
 
 impl<'s> StoreTx<'s> for SqliteTx<'s> {
     fn get(&self, key: &[u8], _for_update: bool) -> Result<Option<Vec<u8>>> {
-        self.ensure_stmt(GET_QUERY);
+        self.ensure_stmt(GET_QUERY)?;
         let mut statement = self.stmts[GET_QUERY].lock().unwrap();
         let statement = statement.as_mut().unwrap();
-        statement.reset().unwrap();
+        statement.reset().into_diagnostic()?;
 
-        statement.bind((1, key)).unwrap();
+        statement.bind((1, key)).into_diagnostic()?;
         Ok(match statement.next().into_diagnostic()? {
             State::Row => {
                 let res = statement.read::<Vec<u8>, _>(0).into_diagnostic()?;
@@ -209,13 +238,13 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     }
 
     fn par_put(&self, key: &[u8], val: &[u8]) -> Result<()> {
-        self.ensure_stmt(PUT_QUERY);
+        self.ensure_stmt(PUT_QUERY)?;
         let mut statement = self.stmts[PUT_QUERY].lock().unwrap();
         let statement = statement.as_mut().unwrap();
-        statement.reset().unwrap();
+        statement.reset().into_diagnostic()?;
 
-        statement.bind((1, key)).unwrap();
-        statement.bind((2, val)).unwrap();
+        statement.bind((1, key)).into_diagnostic()?;
+        statement.bind((2, val)).into_diagnostic()?;
         while statement.next().into_diagnostic()? != State::Done {}
         Ok(())
     }
@@ -225,12 +254,12 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     }
 
     fn par_del(&self, key: &[u8]) -> Result<()> {
-        self.ensure_stmt(DEL_QUERY);
+        self.ensure_stmt(DEL_QUERY)?;
         let mut statement = self.stmts[DEL_QUERY].lock().unwrap();
         let statement = statement.as_mut().unwrap();
-        statement.reset().unwrap();
+        statement.reset().into_diagnostic()?;
 
-        statement.bind((1, key)).unwrap();
+        statement.bind((1, key)).into_diagnostic()?;
         while statement.next().into_diagnostic()? != State::Done {}
 
         Ok(())
@@ -240,21 +269,18 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         let query = r#"
                 delete from cozo where k >= ? and k < ?;
             "#;
-        let mut statement = self.conn.as_ref().unwrap().prepare(query).unwrap();
-
-        statement.bind((1, lower)).unwrap();
-        statement.bind((2, upper)).unwrap();
-        while statement.next().unwrap() != State::Done {}
+        let mut statement = self.prepare_range(query, lower, upper)?;
+        while statement.next().into_diagnostic()? != State::Done {}
         Ok(())
     }
 
     fn exists(&self, key: &[u8], _for_update: bool) -> Result<bool> {
-        self.ensure_stmt(EXISTS_QUERY);
+        self.ensure_stmt(EXISTS_QUERY)?;
         let mut statement = self.stmts[EXISTS_QUERY].lock().unwrap();
         let statement = statement.as_mut().unwrap();
-        statement.reset().unwrap();
+        statement.reset().into_diagnostic()?;
 
-        statement.bind((1, key)).unwrap();
+        statement.bind((1, key)).into_diagnostic()?;
         Ok(match statement.next().into_diagnostic()? {
             State::Row => true,
             State::Done => false,
@@ -265,8 +291,9 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         if let Right(ShardedLockWriteGuard { .. }) = self.lock {
             if !self.committed {
                 let query = r#"commit;"#;
-                let mut statement = self.conn.as_ref().unwrap().prepare(query).unwrap();
+                let mut statement = self.prepare(query)?;
                 while statement.next().into_diagnostic()? != State::Done {}
+                drop(statement);
                 self.committed = true;
             } else {
                 bail!("multiple commits")
@@ -285,11 +312,10 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     {
         // Range scans cannot use cached prepared statements, as several of them
         // can be used at the same time.
-        let query = QUERIES[RANGE_QUERY];
-        let mut statement = self.conn.as_ref().unwrap().prepare(query).unwrap();
-        statement.bind((1, lower)).unwrap();
-        statement.bind((2, upper)).unwrap();
-        Box::new(TupleIter(statement))
+        match self.prepare_range(QUERIES[RANGE_QUERY], lower, upper) {
+            Ok(statement) => Box::new(TupleIter(statement)),
+            Err(err) => Box::new(iter::once(Err(err))),
+        }
     }
 
     fn range_skip_scan_tuple<'a>(
@@ -298,14 +324,15 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         upper: &[u8],
         valid_at: ValidityTs,
     ) -> Box<dyn Iterator<Item = Result<Tuple>> + 'a> {
-        let query = QUERIES[SKIP_RANGE_QUERY];
-        let statement = self.conn.as_ref().unwrap().prepare(query).unwrap();
-        Box::new(SkipIter {
-            stmt: statement,
-            valid_at,
-            next_bound: lower.to_vec(),
-            upper_bound: upper.to_vec(),
-        })
+        match self.prepare(QUERIES[SKIP_RANGE_QUERY]) {
+            Ok(stmt) => Box::new(SkipIter {
+                stmt,
+                valid_at,
+                next_bound: lower.to_vec(),
+                upper_bound: upper.to_vec(),
+            }),
+            Err(err) => Box::new(iter::once(Err(err))),
+        }
     }
 
     fn range_scan<'a>(
@@ -316,25 +343,21 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     where
         's: 'a,
     {
-        let query = QUERIES[RANGE_QUERY];
-        let mut statement = self.conn.as_ref().unwrap().prepare(query).unwrap();
-        statement.bind((1, lower)).unwrap();
-        statement.bind((2, upper)).unwrap();
-        Box::new(RawIter(statement))
+        match self.prepare_range(QUERIES[RANGE_QUERY], lower, upper) {
+            Ok(statement) => Box::new(RawIter(statement)),
+            Err(err) => Box::new(iter::once(Err(err))),
+        }
     }
 
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>
     where
         's: 'a,
     {
-        let query = QUERIES[COUNT_RANGE_QUERY];
-        let mut statement = self.conn.as_ref().unwrap().prepare(query).unwrap();
-        statement.bind((1, lower)).unwrap();
-        statement.bind((2, upper)).unwrap();
+        let mut statement = self.prepare_range(QUERIES[COUNT_RANGE_QUERY], lower, upper)?;
         match statement.next() {
             Ok(State::Done) => bail!("range count query returned no rows"),
             Ok(State::Row) => {
-                let k = statement.read::<i64, _>(0).unwrap();
+                let k = statement.read::<i64, _>(0).into_diagnostic()?;
                 Ok(k as usize)
             }
             Err(err) => bail!(err),
@@ -345,13 +368,10 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     where
         's: 'a,
     {
-        let statement = self
-            .conn
-            .as_ref()
-            .unwrap()
-            .prepare("select k, v from cozo order by k;")
-            .unwrap();
-        Box::new(RawIter(statement))
+        match self.prepare("select k, v from cozo order by k;") {
+            Ok(statement) => Box::new(RawIter(statement)),
+            Err(err) => Box::new(iter::once(Err(err))),
+        }
     }
 }
 
@@ -448,5 +468,132 @@ mod concurrent_read_flag_tests {
         drop(reader);
         let writer = db.db.transact(true).unwrap();
         assert!(!writer.is_concurrent_read_safe());
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::{DataValue, ScriptMutability};
+
+    /// Two `Db` instances on one file share no in-process lock, so they contend through
+    /// SQLite's file locks exactly as two processes do.
+    fn db_with_rows() -> (tempfile::TempDir, PathBuf, crate::Db<SqliteStorage>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("busy.sqlite");
+        let db = new_cozo_sqlite(&path).unwrap();
+        run(&db, ":create t {k: Int}").unwrap();
+        run(&db, "?[k] <- [[1]] :put t {k}").unwrap();
+        (tmp, path, db)
+    }
+
+    fn run(db: &crate::Db<SqliteStorage>, script: &str) -> Result<crate::NamedRows> {
+        db.run_script(script, Default::default(), ScriptMutability::Mutable)
+    }
+
+    fn lock(path: &Path, begin: &str) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute(begin).unwrap();
+        conn
+    }
+
+    fn assert_locked<T>(res: Result<T>) {
+        let msg = match res {
+            Ok(_) => panic!("expected a busy error"),
+            Err(err) => format!("{err:?}"),
+        };
+        assert!(msg.contains("locked"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn write_waits_for_lock_released_in_time() {
+        let (_tmp, path, db) = db_with_rows();
+        let other = lock(&path, "begin immediate;");
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            other.execute("commit;").unwrap();
+        });
+        run(&db, "?[k] <- [[2]] :put t {k}").unwrap();
+        holder.join().unwrap();
+        let rows = run(&db, "?[count(k)] := *t{k}").unwrap().rows;
+        assert_eq!(rows[0][0], DataValue::from(2));
+    }
+
+    #[test]
+    fn concurrent_read_modify_write_loses_nothing() {
+        let (_tmp, path, db) = db_with_rows();
+        run(&db, ":create c {id: Int => n: Int}").unwrap();
+        run(&db, "?[id, n] <- [[0, 0]] :put c {id => n}").unwrap();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let db = new_cozo_sqlite(&path).unwrap();
+                thread::spawn(move || {
+                    for _ in 0..10 {
+                        run(&db, "?[id, n] := *c{id, n: m}, n = m + 1 :put c {id => n}").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let rows = run(&db, "?[n] := *c{n}").unwrap().rows;
+        assert_eq!(rows[0][0], DataValue::from(20));
+    }
+
+    /// Relation ids prefix the keys of a relation, so two relations with one id share rows.
+    #[test]
+    fn relations_created_by_two_instances_stay_separate() {
+        let (_tmp, path, a) = db_with_rows();
+        let b = new_cozo_sqlite(&path).unwrap();
+        run(&a, ":create from_a {k: Int}").unwrap();
+        run(&b, ":create from_b {k: Int}").unwrap();
+        run(&a, "?[k] <- [[10]] :put from_a {k}").unwrap();
+        run(&b, "?[k] <- [[20]] :put from_b {k}").unwrap();
+        let rows = run(&a, "?[k] := *from_a{k}").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], DataValue::from(10));
+    }
+
+    #[test]
+    fn write_gives_up_with_an_error_when_lock_is_held() {
+        let (_tmp, path, db) = db_with_rows();
+        let other = lock(&path, "begin immediate;");
+        let start = Instant::now();
+        assert_locked(run(&db, "?[k] <- [[2]] :put t {k}"));
+        assert!(start.elapsed() >= Duration::from_secs(4));
+        assert!(start.elapsed() < Duration::from_secs(30));
+
+        // The failed write must leave the instance usable.
+        other.execute("rollback;").unwrap();
+        run(&db, "?[k] <- [[2]] :put t {k}").unwrap();
+    }
+
+    #[test]
+    fn read_and_open_error_instead_of_panicking_under_exclusive_lock() {
+        let (_tmp, path, db) = db_with_rows();
+        let _other = lock(&path, "begin exclusive;");
+        let open = thread::spawn(move || new_cozo_sqlite(path).map(|_| ()));
+        assert_locked(db.run_script(
+            "?[k] := *t{k}",
+            Default::default(),
+            ScriptMutability::Immutable,
+        ));
+        assert_locked(open.join().unwrap());
+    }
+
+    #[test]
+    fn open_and_read_do_not_wait_for_another_writer() {
+        let (_tmp, path, _db) = db_with_rows();
+        let _other = lock(&path, "begin immediate;");
+        let start = Instant::now();
+        let db = new_cozo_sqlite(&path).unwrap();
+        let rows = run(&db, "?[k] := *t{k}").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }

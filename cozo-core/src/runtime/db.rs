@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[allow(unused_imports)]
-use crossbeam::channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam::channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use crossbeam::sync::ShardedLock;
 use either::{Left, Right};
 use itertools::Itertools;
@@ -871,10 +871,23 @@ impl<'s, S: Storage<'s>> Db<S> {
     }
 
     fn load_last_ids(&'s self) -> Result<()> {
-        let mut tx = self.transact_write()?;
-        self.relation_store_id
-            .store(tx.init_storage()?.0, Ordering::Release);
+        // Opening an existing database must not need the write lock, which another process
+        // may be holding. Only an uninitialized one is written to.
+        let mut tx = self.transact()?;
+        let existing = tx.load_last_relation_id()?;
         tx.commit_tx()?;
+        drop(tx);
+
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let mut tx = self.transact_write()?;
+                let id = tx.init_storage()?;
+                tx.commit_tx()?;
+                id
+            }
+        };
+        self.relation_store_id.store(id.0, Ordering::Release);
         Ok(())
     }
     pub(crate) fn transact(&'s self) -> Result<SessionTx<'s>> {
@@ -1550,9 +1563,11 @@ impl<'s, S: Storage<'s>> Db<S> {
 
         // poison is used to terminate queries early
         let poison = Poison::default();
-        if let Some(secs) = out_opts.timeout {
-            poison.set_timeout(secs)?;
-        }
+        // dropping the timeout when the query is done also ends its timer thread
+        let _timeout = match out_opts.timeout {
+            Some(secs) => Some(poison.set_timeout(secs)?),
+            None => None,
+        };
         // give the query an ID and store it so that it can be queried and cancelled
         let id = self.queries_count.fetch_add(1, Ordering::AcqRel);
 
@@ -1986,18 +2001,32 @@ impl Poison {
         Ok(())
     }
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn set_timeout(&self, _secs: f64) -> Result<()> {
+    pub(crate) fn set_timeout(&self, _secs: f64) -> Result<QueryTimeout> {
         bail!("Cannot set timeout when threading is disallowed");
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_timeout(&self, secs: f64) -> Result<()> {
+    pub(crate) fn set_timeout(&self, secs: f64) -> Result<QueryTimeout> {
         let pill = self.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_micros((secs * 1000000.) as u64));
-            pill.0.store(true, Ordering::Relaxed);
-        });
-        Ok(())
+        let timeout = Duration::from_micros((secs * 1000000.) as u64);
+        let (cancel, cancelled) = bounded::<()>(0);
+        thread::Builder::new()
+            .name("cozo-query-timeout".to_string())
+            .spawn(move || {
+                // Nothing is ever sent: the wait ends early only when `cancel` is dropped.
+                if cancelled.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+                    pill.0.store(true, Ordering::Relaxed);
+                }
+            })
+            .into_diagnostic()?;
+        Ok(QueryTimeout { _cancel: cancel })
     }
+}
+
+/// A pending query timeout. Dropping it cancels the timeout and ends its timer thread.
+#[must_use]
+pub(crate) struct QueryTimeout {
+    #[cfg(not(target_arch = "wasm32"))]
+    _cancel: Sender<()>,
 }
 
 pub(crate) fn seconds_since_the_epoch() -> Result<f64> {
