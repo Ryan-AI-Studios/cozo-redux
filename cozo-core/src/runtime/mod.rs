@@ -11,6 +11,7 @@ pub(crate) mod db;
 #[cfg(test)]
 mod graph_tests;
 pub(crate) mod hnsw;
+pub(crate) mod hnsw_bulk;
 pub(crate) mod hnsw_create_stats;
 #[cfg(test)]
 mod hnsw_create_stats_test;

@@ -369,6 +369,20 @@ impl RelationHandle {
         }
     }
 
+    /// Like [`Self::scan_all`], but the rows are for [`decode_tuple_from_kv`].
+    pub(crate) fn scan_all_raw<'a>(
+        &self,
+        tx: &'a SessionTx<'_>,
+    ) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a> {
+        let lower = Tuple::default().encode_as_key(self.id);
+        let upper = Tuple::default().encode_as_key(self.id.next());
+        if self.is_temp {
+            tx.temp_store_tx.range_scan(&lower, &upper)
+        } else {
+            tx.store_tx.range_scan(&lower, &upper)
+        }
+    }
+
     pub(crate) fn skip_scan_all<'a>(
         &self,
         tx: &'a SessionTx<'_>,
@@ -1174,15 +1188,6 @@ impl<'a> SessionTx<'a> {
         };
 
         // populate index
-        let mut all_tuples = TempCollector::default();
-        let scan_start =
-            crate::runtime::hnsw_create_stats::is_active().then(web_time::Instant::now);
-        for tuple in rel_handle.scan_all(self) {
-            all_tuples.push(tuple?);
-        }
-        if let Some(start) = scan_start {
-            crate::runtime::hnsw_create_stats::record_scan(start.elapsed());
-        }
         let filter = if let Some(f_code) = &manifest.index_filter {
             let parsed = CozoScriptParser::parse(Rule::expr, f_code)
                 .into_diagnostic()?
@@ -1201,18 +1206,29 @@ impl<'a> SessionTx<'a> {
             Some(&filter)
         };
         let mut stack = vec![];
-        let mut vec_cache = VectorCache::new(manifest.distance);
-        crate::runtime::hnsw_create_stats::record_cache_instance();
-        for tuple in all_tuples.into_iter() {
-            self.hnsw_put_with_cache(
-                &manifest,
-                &rel_handle,
-                &idx_handle,
-                filter,
-                &mut stack,
-                &tuple,
-                &mut vec_cache,
-            )?;
+        if !self.hnsw_bulk_create(&manifest, &rel_handle, &idx_handle, filter, &mut stack)? {
+            let mut all_tuples = TempCollector::default();
+            let scan_start =
+                crate::runtime::hnsw_create_stats::is_active().then(web_time::Instant::now);
+            for tuple in rel_handle.scan_all(self) {
+                all_tuples.push(tuple?);
+            }
+            if let Some(start) = scan_start {
+                crate::runtime::hnsw_create_stats::record_scan(start.elapsed());
+            }
+            let mut vec_cache = VectorCache::new(manifest.distance);
+            crate::runtime::hnsw_create_stats::record_cache_instance();
+            for tuple in all_tuples.into_iter() {
+                self.hnsw_put_with_cache(
+                    &manifest,
+                    &rel_handle,
+                    &idx_handle,
+                    filter,
+                    &mut stack,
+                    &tuple,
+                    &mut vec_cache,
+                )?;
+            }
         }
 
         rel_handle

@@ -134,6 +134,8 @@ pub(super) fn hnsw_create(db: &DbInstance, dim: usize, ef_construction: usize) {
     hnsw_create_cfg(db, HnswCreateCfg::m16(dim, ef_construction));
 }
 
+/// The filter keeps every row. It is there because an index with a filter is always searched
+/// through its links, and that search is what the tests with this fixture are about.
 pub(super) fn hnsw_create_cfg(db: &DbInstance, cfg: HnswCreateCfg) {
     let keep = if cfg.keep_pruned_connections {
         ", keep_pruned_connections: true"
@@ -146,7 +148,7 @@ pub(super) fn hnsw_create_cfg(db: &DbInstance, cfg: HnswCreateCfg) {
         ""
     };
     db.run_default(&format!(
-        "::hnsw create snippet_embedding:snippet_idx {{ dim: {}, dtype: F32, fields: [embedding], distance: L2, m: {}, ef_construction: {}{keep}{extend} }}",
+        "::hnsw create snippet_embedding:snippet_idx {{ dim: {}, dtype: F32, fields: [embedding], distance: L2, m: {}, ef_construction: {}, filter: id >= 0{keep}{extend} }}",
         cfg.dim, cfg.m, cfg.ef_construction
     ))
     .unwrap();

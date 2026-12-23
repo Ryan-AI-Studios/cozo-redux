@@ -4,6 +4,26 @@
 
 No on-disk format change, no CozoScript change.
 
+### Performance
+
+Measured on a copy of a real Ledgerful store on Windows: SQLite, 12,548 vectors of 768 dimensions, 340,921 edges. Medians, before and after.
+
+| Statement | Before | After |
+| :--- | ---: | ---: |
+| `::hnsw create` (`m: 16`, `ef_construction: 100`) | 346.8 s | 2.8 s |
+| Vector search, `k: 100, ef: 100`, database kept open | 227 ms | 25 ms |
+| Vector search, database opened for each query | 214 ms | 46 ms |
+| Replacing a row that has an indexed vector | 133 ms | 36–41 ms |
+| `*edge{source, target}, source = 'x'` | 689 ms | 0.4 ms |
+| `CommunityDetectionLouvain` | 63.6 s | 1.6 s |
+| Reading a whole relation (`count`) | 716 ms | 492 ms |
+
+* **`::hnsw create` builds the index in memory** and then writes the same rows as before in key order, in the same transaction. The same vectors now always give the same index. Vectors that a search could not reach (10 of 12,548 in that store) are linked in. Indexes on several fields, on lists of vectors or on F64 vectors, and those with `extend_candidates`, are still built row by row.
+* **Vector search compares the query with every row when that is cheaper** than following the links of the index, which is up to about `500 * ef` rows. The result is then exact. In 100 queries for the nearest 100, the index missed 416 of 10,000 rows, and now none. Indexes with a `filter` or product quantization, and larger ones, are searched through their links as before.
+* **`x = 'text'` after a relation whose first column is `x`** reads only the matching rows, as `*rel{x: 'text'}` always did.
+* `CommunityDetectionLouvain` keeps the totals of each community instead of adding them up again for each node. Same communities on the store above.
+* SQLite reuses its range statements and reads through a memory map (up to SQLite's limit of 2 GB; the rest of a larger file is read as before). Writes, locks and the journal are unchanged. See [BREAKING.md](BREAKING.md).
+
 ### Dependencies
 
 * **Vendored crates now reach downstream users.** `graph`, `graph_builder`, `fast2s` and `tikv-client` are path dependencies instead of `[patch.crates-io]` entries, which Cargo ignores for dependents. A git dependency on `cozo` no longer pulls in `fxhash` (RUSTSEC-2025-0057) or `bincode` (RUSTSEC-2025-0141), and works with current rayon releases (tested with 1.12).
@@ -23,6 +43,8 @@ No on-disk format change, no CozoScript change.
 
 ### Fixed
 
+* **Replacing a row left its old words in the full-text index**, and its old entries in the LSH index, if the relation had no plain index as well. Searches for words that were no longer in a row found it. Entries that are already stale stay until the index is dropped and created again.
+* **Removing or replacing a vector left wrong link counts in the HNSW index** (357 after 50 replaced rows), so later changes kept too few or too many links. Counts that are already wrong stay until the index is dropped and created again.
 * **Two processes creating relations in one SQLite file could give both relations the same internal id**, which mixed their rows. The last id is now re-read inside the write transaction that creates a relation.
 * The timer thread of a query with `:timeout` ends with the query instead of sleeping for the full timeout.
 

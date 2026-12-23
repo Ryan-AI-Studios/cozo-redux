@@ -8,13 +8,14 @@
 
 use crate::data::expr::{eval_bytecode_pred, Bytecode};
 use crate::data::program::HnswSearch;
-use crate::data::relation::VecElementType;
+use crate::data::relation::{ColType, VecElementType};
 use crate::data::tuple::{Tuple, ENCODED_KEY_MIN_LEN};
 use crate::data::value::Vector;
 use crate::parse::sys::HnswDistance;
 use crate::runtime::hnsw_create_stats;
-use crate::runtime::relation::RelationHandle;
+use crate::runtime::relation::{decode_tuple_from_kv, RelationHandle};
 use crate::runtime::transact::SessionTx;
+use crate::utils::simd;
 use crate::{DataValue, SourceSpan};
 use itertools::Itertools;
 use miette::{ensure, miette, Result};
@@ -25,11 +26,14 @@ use rand::Rng;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smartstring::{LazyCompact, SmartString};
 use std::cmp::{max, Reverse};
+use std::collections::BinaryHeap;
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
 const HNSW_PAR_DIST_THRESHOLD: usize = 8;
+/// Never reached by chance, but `m: 1` asks for infinitely many levels.
+const MAX_LEVEL: usize = 30;
 
 #[derive(Debug, Clone, PartialEq, serde_derive::Serialize, serde_derive::Deserialize)]
 pub(crate) struct PqConfig {
@@ -67,11 +71,14 @@ pub(crate) struct HnswIndexManifest {
 
 impl HnswIndexManifest {
     fn get_random_level(&self) -> i64 {
-        let mut rng = rand::thread_rng();
+        -(self.random_level(&mut rand::thread_rng()) as i64)
+    }
+    /// How many levels a new vector gets above the one that holds all vectors.
+    pub(crate) fn random_level(&self, rng: &mut impl Rng) -> usize {
         let uniform_num: f64 = rng.gen_range(0.0..1.0);
         let r = -uniform_num.ln() * self.level_multiplier;
         // the level is the largest integer smaller than r
-        -(r.floor() as i64)
+        (r.floor() as usize).min(MAX_LEVEL)
     }
 }
 
@@ -185,6 +192,18 @@ pub(crate) struct VectorCache {
     pq_codes: FxHashMap<CompoundKey, Vec<u8>>,
 }
 
+/// `a` and `b` must have the same length.
+fn f32_distance(distance: HnswDistance, a: &[f32], b: &[f32]) -> f64 {
+    match distance {
+        HnswDistance::L2 => simd::l2_squared(a, b) as f64,
+        HnswDistance::Cosine => {
+            let norms = simd::dot(a, a) as f64 * simd::dot(b, b) as f64;
+            1.0 - simd::dot(a, b) as f64 / norms.sqrt()
+        }
+        HnswDistance::InnerProduct => 1. - simd::dot(a, b) as f64,
+    }
+}
+
 impl VectorCache {
     pub(crate) fn new(distance: HnswDistance) -> Self {
         Self {
@@ -200,48 +219,24 @@ impl VectorCache {
         hnsw_create_stats::record_cache_peak(self.cache.len());
     }
     fn dist(&self, v1: &Vector, v2: &Vector) -> Result<f64> {
-        match self.distance {
-            HnswDistance::L2 => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    let diff = a - b;
-                    Ok(diff.dot(&diff) as f64)
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    let diff = a - b;
-                    Ok(diff.dot(&diff))
-                }
-                _ => bail!("Cannot compute L2 distance between {:?} and {:?}", v1, v2),
-            },
-            HnswDistance::Cosine => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    let a_norm = a.dot(a) as f64;
-                    let b_norm = b.dot(b) as f64;
-                    let dot = a.dot(b) as f64;
-                    Ok(1.0 - dot / (a_norm * b_norm).sqrt())
-                }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    let a_norm = a.dot(a);
-                    let b_norm = b.dot(b);
-                    let dot = a.dot(b);
-                    Ok(1.0 - dot / (a_norm * b_norm).sqrt())
-                }
+        match (v1, v2) {
+            (Vector::F32(a), Vector::F32(b)) => match (a.as_slice(), b.as_slice()) {
+                (Some(a), Some(b)) if a.len() == b.len() => Ok(f32_distance(self.distance, a, b)),
                 _ => bail!(
-                    "Cannot compute cosine distance between {:?} and {:?}",
-                    v1,
-                    v2
+                    "Cannot compare vectors of length {} and {}",
+                    a.len(),
+                    b.len()
                 ),
             },
-            HnswDistance::InnerProduct => match (v1, v2) {
-                (Vector::F32(a), Vector::F32(b)) => {
-                    let dot = a.dot(b);
-                    Ok(1. - dot as f64)
+            (Vector::F64(a), Vector::F64(b)) => Ok(match self.distance {
+                HnswDistance::L2 => {
+                    let diff = a - b;
+                    diff.dot(&diff)
                 }
-                (Vector::F64(a), Vector::F64(b)) => {
-                    let dot = a.dot(b);
-                    Ok(1. - dot)
-                }
-                _ => bail!("Cannot compute inner product between {:?} and {:?}", v1, v2),
-            },
+                HnswDistance::Cosine => 1.0 - a.dot(b) / (a.dot(a) * b.dot(b)).sqrt(),
+                HnswDistance::InnerProduct => 1. - a.dot(b),
+            }),
+            _ => bail!("Cannot compute distance between {:?} and {:?}", v1, v2),
         }
     }
     fn v_dist(&self, v: &Vector, key: &CompoundKey) -> Result<f64> {
@@ -477,6 +472,7 @@ impl<'a> SessionTx<'a> {
                 )?;
                 // add bidirectional links to the nearest neighbors
                 let neighbours = self.hnsw_select_neighbours_heuristic(
+                    tuple_key,
                     q,
                     &found_nn,
                     m_max,
@@ -627,6 +623,7 @@ impl<'a> SessionTx<'a> {
             candidates.push(neighbour_key, OrderedFloat(neighbour_dist));
         }
         let new_candidates = self.hnsw_select_neighbours_heuristic(
+            &target_key.0,
             &vec,
             &candidates,
             m,
@@ -664,6 +661,26 @@ impl<'a> SessionTx<'a> {
                 let new_val_bytes =
                     idx_table.encode_val_only_for_store(&new_val, Default::default())?;
                 self.hnsw_store_put(&new_key_bytes, &new_val_bytes)?;
+
+                // Removing `target_key` later finds this link through the row of the other
+                // direction, so there must be one, if only an ignored one.
+                let mut back_key = vec![DataValue::from(level)];
+                for (tuple, idx, subidx) in [&new, target_key] {
+                    back_key.extend_from_slice(tuple);
+                    back_key.push(DataValue::from(*idx as i64));
+                    back_key.push(DataValue::from(*subidx as i64));
+                }
+                let back_key = idx_table.encode_key_for_store(&back_key, Default::default())?;
+                if !self.store_tx.exists(&back_key, false)? {
+                    let back_val = [
+                        DataValue::from(new_dist),
+                        DataValue::Null,
+                        DataValue::from(true),
+                    ];
+                    let back_val =
+                        idx_table.encode_val_only_for_store(&back_val, Default::default())?;
+                    self.hnsw_store_put(&back_key, &back_val)?;
+                }
             }
         }
         for (old, OrderedFloat(old_dist)) in candidates {
@@ -705,8 +722,10 @@ impl<'a> SessionTx<'a> {
 
         Ok(new_degree)
     }
+    /// The links for the vector `q` of the row `owner`. Vectors of the same row are never linked.
     fn hnsw_select_neighbours_heuristic(
         &self,
+        owner: &[DataValue],
         q: &Vector,
         found: &PriorityQueue<CompoundKey, OrderedFloat<f64>>,
         m: usize,
@@ -732,12 +751,17 @@ impl<'a> SessionTx<'a> {
         let mut discarded: PriorityQueue<_, Reverse<OrderedFloat<_>>> = PriorityQueue::new();
         for (item, dist) in found.iter() {
             // Add to candidates
-            candidates.push(item.clone(), Reverse(*dist));
+            if item.0.as_slice() != owner {
+                candidates.push(item.clone(), Reverse(*dist));
+            }
         }
         if manifest.extend_candidates {
             for (item, _) in found.iter() {
                 // Extend by neighbours
                 for (neighbour_key, _) in self.hnsw_get_neighbours(item, level, idx_table, false)? {
+                    if neighbour_key.0.as_slice() == owner {
+                        continue;
+                    }
                     vec_cache.ensure_key(&neighbour_key, orig_table, self)?;
                     let dist = vec_cache.v_dist(q, &neighbour_key)?;
                     candidates.push(
@@ -1240,6 +1264,7 @@ impl<'a> SessionTx<'a> {
         }
 
         let selected = self.hnsw_select_neighbours_heuristic(
+            &target_key.0,
             &target_vec,
             &candidates,
             m_max,
@@ -1250,12 +1275,15 @@ impl<'a> SessionTx<'a> {
             vec_cache,
         )?;
 
-        let new_degree = selected.len();
+        // A repair only adds links: the current ones stay, also those that were not selected.
+        let added: Vec<_> = selected
+            .iter()
+            .filter(|(new_nbr, _)| !current_set.contains(*new_nbr))
+            .take(m_max.saturating_sub(current_nbrs.len()))
+            .collect();
+        let new_degree = current_nbrs.len() + added.len();
 
-        for (new_nbr, Reverse(OrderedFloat(dist))) in &selected {
-            if current_set.contains(new_nbr) {
-                continue;
-            }
+        for (new_nbr, Reverse(OrderedFloat(dist))) in added {
             // target → new_nbr
             let mut out_key = vec![DataValue::from(layer)];
             out_key.extend_from_slice(&target_key.0);
@@ -1282,8 +1310,19 @@ impl<'a> SessionTx<'a> {
             in_key.extend_from_slice(&target_key.0);
             in_key.push(DataValue::from(target_key.1 as i64));
             in_key.push(DataValue::from(target_key.2 as i64));
+            let in_key = idx_table.encode_key_for_store(&in_key, Default::default())?;
+            if let Some(existing) = self.store_tx.get(&in_key, false)? {
+                if decode_metadata(&existing)?
+                    .get(2)
+                    .and_then(DataValue::get_bool)
+                    == Some(false)
+                {
+                    // `new_nbr` has this link already, and counts it.
+                    continue;
+                }
+            }
             self.hnsw_store_put(
-                &idx_table.encode_key_for_store(&in_key, Default::default())?,
+                &in_key,
                 &idx_table.encode_val_only_for_store(&edge_val, Default::default())?,
             )?;
 
@@ -1403,7 +1442,21 @@ impl<'a> SessionTx<'a> {
                 in_key.push(DataValue::from(idx as i64));
                 in_key.push(DataValue::from(subidx as i64));
                 let in_key_bytes = idx_table.encode_key_for_store(&in_key, Default::default())?;
+                // The neighbour may have dropped its own direction of the link before. Then its
+                // degree does not count this link.
+                let was_counted = match self.store_tx.get(&in_key_bytes, false)? {
+                    Some(bytes) => {
+                        decode_metadata(&bytes)?
+                            .get(2)
+                            .and_then(DataValue::get_bool)
+                            == Some(false)
+                    }
+                    None => false,
+                };
                 self.store_tx.del(&in_key_bytes)?;
+                if !was_counted {
+                    continue;
+                }
 
                 // Decrement neighbour's degree
                 let mut neighbour_self_key = vec![DataValue::from(layer)];
@@ -1511,6 +1564,10 @@ impl<'a> SessionTx<'a> {
             (Vector::F32(v), VecElementType::F64) => Vector::F64(v.mapv(|x| x as f64)),
             (Vector::F64(v), VecElementType::F32) => Vector::F32(v.mapv(|x| x as f32)),
         };
+
+        if let Some(ret) = self.hnsw_exact_knn(&q, config, filter_bytecode, stack)? {
+            return Ok(ret);
+        }
 
         let mut vec_cache = VectorCache {
             cache: Default::default(),
@@ -1657,39 +1714,7 @@ impl<'a> SessionTx<'a> {
                     .get(self, &cand_key.0)?
                     .ok_or_else(|| miette!("corrupted index"))?;
 
-                // make sure the order is the same as in all_bindings()!!!
-                if config.bind_field.is_some() {
-                    let field = if cand_key.1 < config.base_handle.metadata.keys.len() {
-                        config.base_handle.metadata.keys[cand_key.1].name.clone()
-                    } else {
-                        config.base_handle.metadata.non_keys
-                            [cand_key.1 - config.base_handle.metadata.keys.len()]
-                        .name
-                        .clone()
-                    };
-                    cand_tuple.push(DataValue::Str(field));
-                }
-                if config.bind_field_idx.is_some() {
-                    cand_tuple.push(if cand_key.2 < 0 {
-                        DataValue::Null
-                    } else {
-                        DataValue::from(cand_key.2 as i64)
-                    });
-                }
-                if config.bind_distance.is_some() {
-                    cand_tuple.push(DataValue::from(distance));
-                }
-                if config.bind_vector.is_some() {
-                    let vec = if cand_key.2 < 0 {
-                        cand_tuple[cand_key.1].clone()
-                    } else {
-                        match &cand_tuple[cand_key.1] {
-                            DataValue::List(v) => v[cand_key.2 as usize].clone(),
-                            v => bail!("corrupted index value {:?}", v),
-                        }
-                    };
-                    cand_tuple.push(vec);
-                }
+                hnsw_add_bindings(config, &cand_key, distance, &mut cand_tuple)?;
 
                 if let Some((code, span)) = filter_bytecode {
                     if !eval_bytecode_pred(code, &cand_tuple, stack, *span)? {
@@ -1953,24 +1978,227 @@ impl<'a> SessionTx<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use rand::Rng;
-    use std::collections::BTreeMap;
+/// Append the values of the optional bindings of a search to the row `cand_tuple`.
+fn hnsw_add_bindings(
+    config: &HnswSearch,
+    cand_key: &CompoundKey,
+    distance: f64,
+    cand_tuple: &mut Tuple,
+) -> Result<()> {
+    // make sure the order is the same as in all_bindings()!!!
+    if config.bind_field.is_some() {
+        let field = if cand_key.1 < config.base_handle.metadata.keys.len() {
+            config.base_handle.metadata.keys[cand_key.1].name.clone()
+        } else {
+            config.base_handle.metadata.non_keys
+                [cand_key.1 - config.base_handle.metadata.keys.len()]
+            .name
+            .clone()
+        };
+        cand_tuple.push(DataValue::Str(field));
+    }
+    if config.bind_field_idx.is_some() {
+        cand_tuple.push(if cand_key.2 < 0 {
+            DataValue::Null
+        } else {
+            DataValue::from(cand_key.2 as i64)
+        });
+    }
+    if config.bind_distance.is_some() {
+        cand_tuple.push(DataValue::from(distance));
+    }
+    if config.bind_vector.is_some() {
+        let vec = if cand_key.2 < 0 {
+            cand_tuple[cand_key.1].clone()
+        } else {
+            match &cand_tuple[cand_key.1] {
+                DataValue::List(v) => v[cand_key.2 as usize].clone(),
+                v => bail!("corrupted index value {:?}", v),
+            }
+        };
+        cand_tuple.push(vec);
+    }
+    Ok(())
+}
 
-    #[test]
-    fn test_random_level() {
-        let m = 20;
-        let mult = 1. / (m as f64).ln();
-        let mut rng = rand::thread_rng();
-        let mut collected = BTreeMap::new();
-        for _ in 0..10000 {
-            let uniform_num: f64 = rng.gen_range(0.0..1.0);
-            let r = -uniform_num.ln() * mult;
-            // the level is the largest integer smaller than r
-            let level = -(r.floor() as i64);
-            collected.entry(level).and_modify(|x| *x += 1).or_insert(1);
+/// A row found by the exact search. The order is by distance, then by key.
+struct ExactHit {
+    distance: OrderedFloat<f64>,
+    position: usize,
+    tuple: Tuple,
+}
+
+impl PartialEq for ExactHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for ExactHit {}
+impl PartialOrd for ExactHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ExactHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.distance, self.position).cmp(&(other.distance, other.position))
+    }
+}
+
+/// Reads the vector of a stored row without decoding the row, if the vector is its last column.
+///
+/// Two stored rows that begin with the same bytes, up to the vector in one of them, have the
+/// vector at the same place.
+struct RawVectors {
+    is_last_column: bool,
+    head: Vec<u8>,
+    vector: Vec<f32>,
+}
+
+impl RawVectors {
+    fn new(is_last_column: bool) -> Self {
+        Self {
+            is_last_column,
+            head: vec![],
+            vector: vec![],
         }
-        println!("{:?}", collected);
+    }
+
+    /// Take the place of the vector from a row that was decoded.
+    fn learn(&mut self, val: &[u8], vector: &Vector) {
+        let Vector::F32(vector) = vector else { return };
+        let Some(head_len) = val.len().checked_sub(vector.len() * 4) else {
+            return;
+        };
+        let (head, tail) = val.split_at(head_len);
+        let is_at_end = tail
+            .as_chunks()
+            .0
+            .iter()
+            .zip(vector)
+            .all(|(bytes, x)| *bytes == x.to_ne_bytes());
+        if self.is_last_column && is_at_end && !vector.is_empty() {
+            self.head = head.to_vec();
+            self.vector = vec![0.; vector.len()];
+        }
+    }
+
+    fn read(&mut self, val: &[u8]) -> Option<&[f32]> {
+        let tail = val.strip_prefix(self.head.as_slice())?;
+        if self.vector.is_empty() || tail.len() != self.vector.len() * 4 {
+            return None;
+        }
+        for (x, bytes) in self.vector.iter_mut().zip(tail.as_chunks().0) {
+            *x = f32::from_ne_bytes(*bytes);
+        }
+        Some(&self.vector)
+    }
+}
+
+/// Reading a relation in order costs far less per row than following links through the index,
+/// so up to this many rows per unit of `ef` it is faster to compare the query with every row.
+const EXACT_SEARCH_ROWS_PER_EF: usize = 500;
+
+impl SessionTx<'_> {
+    /// Answer a search by comparing the query with every row, if that is the cheaper way.
+    fn hnsw_exact_knn(
+        &self,
+        q: &Vector,
+        config: &HnswSearch,
+        filter_bytecode: &Option<(Vec<Bytecode>, SourceSpan)>,
+        stack: &mut Vec<DataValue>,
+    ) -> Result<Option<Vec<Tuple>>> {
+        let manifest = &config.manifest;
+        let &[field] = manifest.vec_fields.as_slice() else {
+            return Ok(None);
+        };
+        let columns = &config.base_handle.metadata;
+        let is_single_vector = columns
+            .keys
+            .iter()
+            .chain(&columns.non_keys)
+            .nth(field)
+            .is_some_and(|c| matches!(c.typing.coltype, ColType::Vec { .. }));
+        if !is_single_vector || manifest.pq.is_some() || manifest.index_filter.is_some() {
+            return Ok(None);
+        }
+        let limit = config.ef.saturating_mul(EXACT_SEARCH_ROWS_PER_EF);
+        if self.hnsw_is_longer_than(limit, config)? {
+            return Ok(None);
+        }
+
+        let cache = VectorCache::new(manifest.distance);
+        let mut raw = RawVectors::new(
+            field >= columns.keys.len() && field + 1 == columns.keys.len() + columns.non_keys.len(),
+        );
+        let mut hits: BinaryHeap<ExactHit> = BinaryHeap::new();
+        for (position, row) in config.base_handle.scan_all_raw(self).enumerate() {
+            let (key, val) = row?;
+            // Few rows get into the result, so decode a row only if it does.
+            let mut tuple = None;
+            let distance = match (q, raw.read(&val)) {
+                (Vector::F32(q), Some(vector)) if q.len() == vector.len() => match q.as_slice() {
+                    Some(q) => f32_distance(manifest.distance, q, vector),
+                    None => bail!("Invalid query vector slice"),
+                },
+                _ => {
+                    let decoded = decode_tuple_from_kv(&key, &val, None)?;
+                    let Some(DataValue::Vec(vector)) = decoded.get(field) else {
+                        continue;
+                    };
+                    raw.learn(&val, vector);
+                    let distance = cache.dist(q, vector)?;
+                    tuple = Some(decoded);
+                    distance
+                }
+            };
+            let is_near_enough = hits.len() < config.k
+                || hits
+                    .peek()
+                    .is_some_and(|worst| OrderedFloat(distance) < worst.distance);
+            if !is_near_enough || config.radius.is_some_and(|r| distance > r) {
+                continue;
+            }
+            let mut tuple = match tuple {
+                Some(tuple) => tuple,
+                None => decode_tuple_from_kv(&key, &val, None)?,
+            };
+            let key = (tuple[..columns.keys.len()].to_vec().into(), field, -1);
+            hnsw_add_bindings(config, &key, distance, &mut tuple)?;
+            if let Some((code, span)) = filter_bytecode {
+                if !eval_bytecode_pred(code, &tuple, stack, *span)? {
+                    continue;
+                }
+            }
+            hits.push(ExactHit {
+                distance: OrderedFloat(distance),
+                position,
+                tuple,
+            });
+            if hits.len() > config.k {
+                hits.pop();
+            }
+        }
+        let hits = hits.into_sorted_vec();
+        Ok(Some(hits.into_iter().map(|hit| hit.tuple).collect()))
+    }
+
+    /// Whether the index has roughly more than `limit` vectors. A vector is on each further level
+    /// with a probability of `1 / m`, so the few on the third level are enough to tell.
+    fn hnsw_is_longer_than(&self, limit: usize, config: &HnswSearch) -> Result<bool> {
+        let key_len = config.base_handle.metadata.keys.len() + 2;
+        let m = config.manifest.m_neighbours.max(1);
+        let limit_on_level = limit / m.saturating_mul(m);
+        let mut on_level = 0;
+        for row in config.idx_handle.scan_prefix(self, &[DataValue::from(-2)]) {
+            let row = row?;
+            if row[1..=key_len] == row[key_len + 1..=2 * key_len] {
+                on_level += 1;
+                if on_level > limit_on_level {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
