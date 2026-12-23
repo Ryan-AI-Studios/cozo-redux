@@ -15,7 +15,7 @@ use std::iter;
 use either::{Left, Right};
 use itertools::Itertools;
 use log::debug;
-use miette::{bail, Diagnostic, Result};
+use miette::{Diagnostic, Result};
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 use smartstring::SmartString;

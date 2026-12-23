@@ -10,6 +10,7 @@ No on-disk format change, no CozoScript change.
 * `swapvec` and `fast2s` use `postcard` without its default features, which removes `heapless` and `atomic-polyfill` (RUSTSEC-2023-0089).
 * `chrono-tz` (RUSTSEC-2026-0555, RUSTSEC-2026-0559) is behind the new default feature `timezone`. See [BREAKING.md](BREAKING.md) if you set `default-features = false`.
 * The vendored `graph_builder` requires `memmap2` 0.9.11 or later instead of 0.5.10 (RUSTSEC-2026-0186).
+* Builds without future-incompatibility warnings on current Rust (CI uses 1.100.1). No change to errors or messages.
 * CI builds a crate outside the workspace against each commit (`scripts/check-downstream.sh`).
 
 ### SQLite

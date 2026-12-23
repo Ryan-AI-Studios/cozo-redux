@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 
 use itertools::Itertools;
 use log::error;
-use miette::{bail, ensure, miette, Diagnostic, IntoDiagnostic, Result};
+use miette::{ensure, miette, Diagnostic, IntoDiagnostic, Result};
 use pest::Parser;
 use rmp_serde::Serializer;
 use serde::Serialize;

@@ -45,8 +45,8 @@ pub use miette::Error;
 use miette::Report;
 #[allow(unused_imports)]
 use miette::{
-    bail, miette, GraphicalReportHandler, GraphicalTheme, IntoDiagnostic, JSONReportHandler,
-    Result, ThemeCharacters, ThemeStyles,
+    miette, GraphicalReportHandler, GraphicalTheme, IntoDiagnostic, JSONReportHandler, Result,
+    ThemeCharacters, ThemeStyles,
 };
 use parse::parse_script;
 use parse::CozoScript;
@@ -84,6 +84,17 @@ pub use crate::runtime::db::Payload;
 pub use crate::runtime::db::Poison;
 pub use crate::runtime::db::ScriptMutability;
 pub use crate::runtime::db::TransactionPayload;
+
+/// `miette::bail!` without the semicolon at the end of its expansion.
+///
+/// miette 5 cannot be used in expression position (`_ => bail!(..)`) on newer compilers: Rust 1.99
+/// warns about that semicolon and will reject it later. Declared before the modules, so all of them
+/// see it without an import.
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return Err(miette::miette!($($arg)*))
+    };
+}
 
 /// Core data structures and logic.
 pub mod data;

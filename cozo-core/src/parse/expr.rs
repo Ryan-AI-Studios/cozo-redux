@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use miette::{bail, ensure, Diagnostic, Result};
+use miette::{ensure, Diagnostic, Result};
 use pest::pratt_parser::{Op, PrattParser};
 use smartstring::{LazyCompact, SmartString};
 use std::sync::LazyLock;

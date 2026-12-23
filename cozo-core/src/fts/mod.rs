@@ -15,7 +15,7 @@ use crate::fts::tokenizer::{
 };
 use crate::DataValue;
 use jieba_rs::Jieba;
-use miette::{bail, ensure, miette, Result};
+use miette::{ensure, miette, Result};
 
 static DEFAULT_JIEBA: std::sync::LazyLock<Result<std::sync::Arc<Jieba>, String>> =
     std::sync::LazyLock::new(|| {

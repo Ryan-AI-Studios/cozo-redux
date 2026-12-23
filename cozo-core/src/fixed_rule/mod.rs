@@ -17,7 +17,7 @@ use graph::prelude::{CsrLayout, DirectedCsrGraph, GraphBuilder};
 use itertools::Itertools;
 use miette::IntoDiagnostic;
 #[allow(unused_imports)]
-use miette::{bail, ensure, Diagnostic, Report, Result};
+use miette::{ensure, Diagnostic, Report, Result};
 use smartstring::{LazyCompact, SmartString};
 use thiserror::Error;
 
