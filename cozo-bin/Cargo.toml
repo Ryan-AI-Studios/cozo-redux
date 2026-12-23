@@ -63,6 +63,5 @@ tokio = { version = "1.37.0", features = ["full"] }
 async-stream = "0.3.5"
 futures = "0.3.30"
 crossbeam = "0.8.4"
-eventsource-client = "0.13"
 tower-http = { version = "0.5.2", features = ["full"] }
 rayon = "1.10.0"
