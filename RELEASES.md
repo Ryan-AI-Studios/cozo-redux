@@ -32,6 +32,7 @@ Measured on a copy of a real Ledgerful store on Windows: SQLite, 12,548 vectors 
 * The vendored `graph_builder` requires `memmap2` 0.9.11 or later instead of 0.5.10 (RUSTSEC-2026-0186).
 * This repository's own `Cargo.lock` has no known vulnerabilities (`cargo audit`, checked weekly in CI). Downstream users resolve their own versions.
 * Builds without future-incompatibility warnings on current Rust (CI uses 1.100.1). No change to errors or messages.
+* Removed the unused Node.js binding, and with it 41 Dependabot alerts in its installer's dependencies. See [BREAKING.md](BREAKING.md).
 * CI builds a crate outside the workspace against each commit (`scripts/check-downstream.sh`).
 
 ### SQLite

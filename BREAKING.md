@@ -7,6 +7,7 @@ This document tracks breaking changes and migration requirements for users of th
 * **`default-features = false` drops named timezones.** `format_timestamp(ts, 'Asia/Tokyo')` returns an error unless the new `timezone` feature is enabled. It is on by default, and in `cozo-bin` and all language bindings. `format_timestamp(ts)` is unaffected.
 * **SQLite write transactions lock at the start.** With several processes on one file, a write transaction (including a multi-statement one that only reads so far) now blocks other writers from its first moment, not from its first write. Conflicts wait up to five seconds before returning `database is locked`.
 * **Vector search can return more, and closer, rows.** Up to about `500 * ef` rows the search is now exact. It then returns `k` rows even if `k` is larger than `ef`, and rows at the same distance are in key order. `bind_distance` can differ from before in the last digits of an `f32`.
+* **The Node.js binding (`cozo-lib-nodejs`) is removed.** This fork never published it. The last commit with it is `c762e717`. The npm package `cozo-node` is upstream's and is not affected.
 * **SQLite files are read through a memory map** on 64-bit systems. If the disk fails while a page is read, the process can crash where it returned an error before. The file on disk is not at risk: nothing is written through the map.
 
 ## v0.8.2-redux — no new storage break

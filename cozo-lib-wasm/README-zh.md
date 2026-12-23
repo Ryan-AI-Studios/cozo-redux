@@ -1,6 +1,6 @@
 # Cozo WASM 库（浏览器）
 
-可以在浏览器中运行的 Cozo WASM 库。NodeJS 用户请使用 [原生库](../cozo-lib-nodejs) ：速度更快，功能也更多。
+可以在浏览器中运行的 Cozo WASM 库。
 
 本文叙述的是如何安装设置库本身。有关如何使用 CozoDB（CozoScript）的信息，见 [文档](https://docs.cozodb.org/zh_CN/latest/index.html) 。
 

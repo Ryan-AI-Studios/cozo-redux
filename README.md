@@ -274,7 +274,6 @@ Follow the links in the table below:
 | Language/Environment                                     | Official platform support                                                                                               | Storage |
 |----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|---------|
 | [Python](https://github.com/cozodb/pycozo)               | Linux (x86_64), Mac (ARM64, x86_64), Windows (x86_64)                                                                   | MQR     |
-| [NodeJS](./cozo-lib-nodejs)                              | Linux (x86_64, ARM64), Mac (ARM64, x86_64), Windows (x86_64)                                                            | MQR     |
 | [Web browser](./cozo-lib-wasm)                           | Modern browsers supporting [web assembly](https://developer.mozilla.org/en-US/docs/WebAssembly#browser_compatibility)   | M       |
 | [Java (JVM)](https://github.com/cozodb/cozo-lib-java)    | Linux (x86_64, ARM64), Mac (ARM64, x86_64), Windows (x86_64)                                                            | MQR     |
 | [Clojure (JVM)](https://github.com/cozodb/cozo-clj)      | Linux (x86_64, ARM64), Mac (ARM64, x86_64), Windows (x86_64)                                                            | MQR     |
@@ -385,8 +384,7 @@ Users interact with the query engine with the [Rust API](https://docs.rs/cozo/).
 For all languages/environments except Rust, this part just translates the Rust API
 into something that can be easily consumed by the targets. For Rust, there is no wrapper.
 For example, in the case of the standalone server, the Rust API is translated
-into HTTP endpoints, whereas in the case of NodeJS, the (synchronous) Rust API
-is translated into a series of asynchronous calls from the JavaScript runtime.
+into HTTP endpoints.
 
 If you want to make CozoDB usable in other languages, this part is where your focus
 should be. Any existing generic interop libraries between Rust and your target language

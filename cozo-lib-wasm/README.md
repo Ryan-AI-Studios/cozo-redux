@@ -1,8 +1,6 @@
 # Cozo in web assembly
 
 This crate provides Cozo web assembly modules for browsers.
-If you are targeting NodeJS, use [this](../cozo-lib-nodejs) instead:
-native code is still _much_ faster than WASM.
 
 This document describes how to set up the Cozo WASM module for use.
 To learn how to use CozoDB (CozoScript), read the [docs](https://docs.cozodb.org/en/latest/index.html).
