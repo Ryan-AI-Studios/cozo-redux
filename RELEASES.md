@@ -6,9 +6,10 @@ No on-disk format change, no CozoScript change.
 
 ### Dependencies
 
-* **Vendored crates now reach downstream users.** `graph`, `graph_builder`, `fast2s` and `tikv-client` are path dependencies instead of `[patch.crates-io]` entries, which Cargo ignores for dependents. A git dependency on `cozo` no longer pulls in `fxhash` (RUSTSEC-2025-0057) or `bincode` (RUSTSEC-2025-0141), and works with rayon 1.11.
+* **Vendored crates now reach downstream users.** `graph`, `graph_builder`, `fast2s` and `tikv-client` are path dependencies instead of `[patch.crates-io]` entries, which Cargo ignores for dependents. A git dependency on `cozo` no longer pulls in `fxhash` (RUSTSEC-2025-0057) or `bincode` (RUSTSEC-2025-0141), and works with current rayon releases (tested with 1.12).
 * `swapvec` and `fast2s` use `postcard` without its default features, which removes `heapless` and `atomic-polyfill` (RUSTSEC-2023-0089).
 * `chrono-tz` (RUSTSEC-2026-0555, RUSTSEC-2026-0559) is behind the new default feature `timezone`. See [BREAKING.md](BREAKING.md) if you set `default-features = false`.
+* The vendored `graph_builder` requires `memmap2` 0.9.11 or later instead of 0.5.10 (RUSTSEC-2026-0186).
 * CI builds a crate outside the workspace against each commit (`scripts/check-downstream.sh`).
 
 ### SQLite
