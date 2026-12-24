@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Formatter, Write};
 use std::iter;
+use std::sync::Arc;
 
 use either::{Left, Right};
 use itertools::Itertools;
@@ -18,6 +19,7 @@ use log::debug;
 use miette::{Diagnostic, Result};
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use smartstring::SmartString;
 use thiserror::Error;
 
@@ -25,14 +27,15 @@ use crate::data::expr::{compute_bounds, eval_bytecode, eval_bytecode_pred, Bytec
 use crate::data::program::{FtsSearch, HnswSearch, MagicSymbol};
 use crate::data::relation::{ColType, NullableColType};
 use crate::data::symb::Symbol;
-use crate::data::tuple::{Tuple, TupleIter};
+use crate::data::tuple::{Tuple, TupleIter, TupleT};
 use crate::data::value::{DataValue, ValidityTs};
 use crate::parse::SourceSpan;
 use crate::runtime::minhash_lsh::LshSearch;
-use crate::runtime::relation::RelationHandle;
+use crate::runtime::relation::{decode_needed_columns, decode_tuple_from_kv, RelationHandle};
 use crate::runtime::temp_store::EpochStore;
 use crate::runtime::transact::SessionTx;
 use crate::utils::swap_option_result;
+use crate::RowMapperFactory;
 
 pub(crate) enum RelAlgebra {
     Fixed(InlineFixedRA),
@@ -530,6 +533,7 @@ impl RelAlgebra {
                 storage,
                 filters: vec![],
                 filters_bytecodes: vec![],
+                needed: None,
                 span,
             })),
             Some(vld) => {
@@ -613,6 +617,7 @@ impl RelAlgebra {
                 storage,
                 mut filters,
                 filters_bytecodes,
+                needed: _,
                 span,
             }) => {
                 filters.push(filter);
@@ -621,6 +626,7 @@ impl RelAlgebra {
                     storage,
                     filters,
                     filters_bytecodes,
+                    needed: None,
                     span,
                 })
             }
@@ -812,13 +818,19 @@ impl ReorderRA {
                     .expect("program logic error: reorder indices mismatch")
             })
             .collect_vec();
+        let is_unique = reorder_indices.iter().all_unique();
         Ok(Box::new(
             self.relation
                 .iter(tx, delta_rule, stores)?
-                .map_ok(move |tuple| {
-                    let old = tuple;
-                    let new = reorder_indices.iter().map(|i| old[*i].clone()).collect();
-                    new
+                .map_ok(move |mut old| {
+                    let take = |i: &usize| {
+                        if is_unique {
+                            std::mem::replace(&mut old[*i], DataValue::Null)
+                        } else {
+                            old[*i].clone()
+                        }
+                    };
+                    reorder_indices.iter().map(take).collect()
                 }),
         ))
     }
@@ -939,6 +951,15 @@ fn invert_option_err<T>(v: Result<Option<T>>) -> Option<Result<T>> {
     }
 }
 
+/// Each of the rows appended to a copy of `left`.
+fn join_rows<'a>(left: Tuple, rows: TupleIter<'a>) -> impl Iterator<Item = Result<Tuple>> + 'a {
+    rows.map_ok(move |row| {
+        let mut ret = left.clone();
+        ret.extend(row);
+        ret
+    })
+}
+
 fn filter_iter(
     filters_bytecodes: Vec<(Vec<Bytecode>, SourceSpan)>,
     it: impl Iterator<Item = Result<Tuple>>,
@@ -980,6 +1001,8 @@ pub(crate) struct StoredRA {
     pub(crate) storage: RelationHandle,
     pub(crate) filters: Vec<Expr>,
     pub(crate) filters_bytecodes: Vec<(Vec<Bytecode>, SourceSpan)>,
+    /// Whether anything uses the column. All are needed as long as this is not known.
+    pub(crate) needed: Option<Arc<[bool]>>,
     pub(crate) span: SourceSpan,
 }
 
@@ -1427,7 +1450,161 @@ impl StoredWithValidityRA {
     }
 }
 
+/// How many keys [`StoredRA::point_lookup_join`] remembers.
+const MAX_KNOWN_KEYS: usize = 1 << 16;
+
+/// The values that a row must have, each with the position of its column.
+fn joined_values(
+    left: &Tuple,
+    (left_join_indices, right_join_indices): &(Vec<usize>, Vec<usize>),
+) -> Vec<(DataValue, usize)> {
+    let values = left_join_indices.iter().map(|i| left[*i].clone());
+    values.zip(right_join_indices.iter().copied()).collect()
+}
+
+/// For joins that read from the store once per tuple. The lock is only worth it if there is more
+/// than one, and it goes away together with the iterator.
+fn with_read_lock<'a>(tx: &'a SessionTx<'_>, left_iter: TupleIter<'a>) -> TupleIter<'a> {
+    let mut count = 0;
+    let mut locks = vec![];
+    Box::new(left_iter.inspect(move |_| {
+        count += 1;
+        if count == 2 {
+            locks.extend(tx.store_tx.read_lock());
+        }
+    }))
+}
+
 impl StoredRA {
+    fn note_needed_columns(&mut self, used: &BTreeSet<Symbol>) -> Result<()> {
+        let mut used = used.clone();
+        for filter in &self.filters {
+            used.extend(filter.bindings()?);
+        }
+        let was_needed = self.needed.take();
+        let is_needed = |(i, binding)| {
+            used.contains(binding) || was_needed.as_ref().is_some_and(|needed| needed[i])
+        };
+        self.needed = Some(self.bindings.iter().enumerate().map(is_needed).collect());
+        Ok(())
+    }
+
+    fn needs_values(&self) -> bool {
+        match &self.needed {
+            None => true,
+            Some(needed) => needed[self.storage.metadata.keys.len()..].contains(&true),
+        }
+    }
+
+    /// The number of rows, if it can be told without looking at them.
+    pub(crate) fn count_rows(&self, tx: &SessionTx<'_>) -> Result<Option<usize>> {
+        if self.filters.is_empty() {
+            self.storage.count_all(tx).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// All rows that have the values of `left` in the joined columns, in the order of the keys.
+    fn single_join<'a>(
+        &'a self,
+        tx: &'a SessionTx<'_>,
+        left: Tuple,
+        join_indices: (Vec<usize>, Vec<usize>),
+        eliminate_indices: BTreeSet<usize>,
+    ) -> TupleIter<'a> {
+        if let Some(rows) = self.mapped_single_join(tx, &left, &join_indices, &eliminate_indices) {
+            return rows;
+        }
+        let joined = joined_values(&left, &join_indices);
+        let is_joined = move |row: &Tuple| joined.iter().all(|(val, i)| row[*i] == *val);
+        let rows = filter_iter(self.filters_bytecodes.clone(), self.storage.scan_all(tx));
+        let rows = Box::new(rows.filter_ok(is_joined));
+        Box::new(
+            join_rows(left, rows).map_ok(move |row| eliminate_from_tuple(row, &eliminate_indices)),
+        )
+    }
+
+    /// [`Self::single_join`] for engines that can pass each row through a mapper. The mapper puts
+    /// the finished tuples together, which leaves little to do for the thread that collects them.
+    fn mapped_single_join<'a>(
+        &'a self,
+        tx: &'a SessionTx<'_>,
+        left: &Tuple,
+        join_indices: &(Vec<usize>, Vec<usize>),
+        eliminate_indices: &BTreeSet<usize>,
+    ) -> Option<TupleIter<'a>> {
+        let mappers = self.row_mappers(joined_values(left, join_indices));
+        let shared = Arc::new((left.clone(), eliminate_indices.clone()));
+        let joined_mappers: RowMapperFactory = Arc::new(move || {
+            let mut map = mappers();
+            let shared = shared.clone();
+            Box::new(move |key, val| {
+                let (left, eliminate_indices) = &*shared;
+                let Some(row) = map(key, val)? else {
+                    return Ok(None);
+                };
+                let columns = left.iter().cloned().chain(row).enumerate();
+                let kept = columns.filter(|(i, _)| !eliminate_indices.contains(i));
+                Ok(Some(kept.map(|(_, val)| val).collect()))
+            })
+        });
+        // The bounds are not exact for some numbers, such as -0.0, so they are used only where
+        // `prefix_join` uses them as well.
+        let (lower, upper) = if left.is_empty() {
+            let keys = &self.bindings[..self.storage.metadata.keys.len()];
+            compute_bounds(&self.filters, keys).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let is_bounded = lower.iter().any(|v| *v != DataValue::Null)
+            || upper.iter().any(|v| *v != DataValue::Bot);
+        let range = if is_bounded {
+            self.storage.prefix_key_range(&[], &lower, &upper)
+        } else {
+            self.storage.key_range()
+        };
+        self.scan(tx, range, &joined_mappers)
+    }
+
+    /// Decodes the needed columns of a row, and leaves it out if it does not have the values in
+    /// the `joined` columns or does not pass the filters.
+    fn row_mappers(&self, joined: Vec<(DataValue, usize)>) -> RowMapperFactory {
+        let joined: Arc<[_]> = joined.into();
+        let needed = self.needed.clone();
+        let filters: Arc<[_]> = self.filters_bytecodes.clone().into();
+        Arc::new(move || {
+            let (joined, needed, filters) = (joined.clone(), needed.clone(), filters.clone());
+            let mut stack = vec![];
+            Box::new(move |key, val| {
+                let tuple = match &needed {
+                    Some(needed) => decode_needed_columns(key, val, needed)?,
+                    None => decode_tuple_from_kv(key, val, None)?,
+                };
+                // The filters come first, because they can raise an error for any row.
+                for (code, span) in filters.iter() {
+                    if !eval_bytecode_pred(code, &tuple, &mut stack, *span)? {
+                        return Ok(None);
+                    }
+                }
+                let is_joined = joined.iter().all(|(val, i)| tuple[*i] == *val);
+                Ok(is_joined.then_some(tuple))
+            })
+        })
+    }
+
+    /// The rows in a range of keys that pass the filters.
+    fn scan<'a>(
+        &self,
+        tx: &'a SessionTx<'_>,
+        (lower, upper): (Vec<u8>, Vec<u8>),
+        mappers: &RowMapperFactory,
+    ) -> Option<TupleIter<'a>> {
+        let needs_values = self.needs_values();
+        self.storage
+            .scan_map(tx, (&lower, &upper), needs_values, mappers.clone())
+    }
+
     fn fill_binding_indices_and_compile(&mut self) -> Result<()> {
         let bindings: BTreeMap<_, _> = self
             .bindings
@@ -1454,6 +1631,9 @@ impl StoredRA {
         right_join_indices: Vec<usize>,
     ) -> Result<TupleIter<'a>> {
         let mut stack = vec![];
+        let needs_values = self.needs_values();
+        // Whether there is a row with this key. The same few keys tend to come again and again.
+        let mut known_keys: FxHashMap<Vec<u8>, bool> = FxHashMap::default();
 
         let it = left_iter
             .map_ok(move |tuple| -> Result<Option<Tuple>> {
@@ -1462,7 +1642,27 @@ impl StoredRA {
                     .map(|i| tuple[*i].clone())
                     .collect_vec();
                 let key = &prefix[0..key_len];
-                match self.storage.get(tx, key)? {
+                let found = if needs_values {
+                    self.storage.get(tx, key)?
+                } else {
+                    let encoded = key.encode_as_key(self.storage.id);
+                    let exists = match known_keys.get(&encoded) {
+                        Some(exists) => *exists,
+                        None => {
+                            let exists = self.storage.exists(tx, key)?;
+                            if known_keys.len() < MAX_KNOWN_KEYS {
+                                known_keys.insert(encoded, exists);
+                            }
+                            exists
+                        }
+                    };
+                    exists.then(|| {
+                        let mut row: Tuple = key.iter().cloned().collect();
+                        row.resize(self.bindings.len(), DataValue::Null);
+                        row
+                    })
+                };
+                match found {
                     None => Ok(None),
                     Some(found) => {
                         for (lk, rk) in left_join_indices.iter().zip(right_join_indices.iter()) {
@@ -1497,6 +1697,7 @@ impl StoredRA {
         (left_join_indices, right_join_indices): (Vec<usize>, Vec<usize>),
         eliminate_indices: BTreeSet<usize>,
     ) -> Result<TupleIter<'a>> {
+        let left_iter = with_read_lock(tx, left_iter);
         let mut right_invert_indices = right_join_indices.iter().enumerate().collect_vec();
         right_invert_indices.sort_by_key(|(_, b)| **b);
         let left_to_prefix_indices = right_invert_indices
@@ -1517,6 +1718,7 @@ impl StoredRA {
             );
         }
 
+        let mappers = self.row_mappers(vec![]);
         let mut skip_range_check = false;
         // In some cases, maybe we can stop as soon as we get one result?
         let it = left_iter
@@ -1535,7 +1737,11 @@ impl StoredRA {
                     if !l_bound.iter().all(|v| *v == DataValue::Null)
                         || !u_bound.iter().all(|v| *v == DataValue::Bot)
                     {
-                        return Left(
+                        let range = self.storage.prefix_key_range(&prefix, &l_bound, &u_bound);
+                        if let Some(rows) = self.scan(tx, range, &mappers) {
+                            return Left(Left(join_rows(tuple, rows)));
+                        }
+                        return Left(Right(
                             self.storage
                                 .scan_bounded_prefix(tx, &prefix, &l_bound, &u_bound)
                                 .map(move |res_found| -> Result<Option<Tuple>> {
@@ -1550,10 +1756,14 @@ impl StoredRA {
                                     Ok(Some(ret))
                                 })
                                 .filter_map(swap_option_result),
-                        );
+                        ));
                     }
                 }
                 skip_range_check = true;
+                let range = self.storage.prefix_key_range(&prefix, &[], &[]);
+                if let Some(rows) = self.scan(tx, range, &mappers) {
+                    return Left(Left(join_rows(tuple, rows)));
+                }
                 Right(
                     self.storage
                         .scan_prefix(tx, &prefix)
@@ -1600,7 +1810,7 @@ impl StoredRA {
 
         if join_is_prefix(&right_join_indices) {
             Ok(Box::new(
-                left_iter
+                with_read_lock(tx, left_iter)
                     .map_ok(move |tuple| -> Result<Option<Tuple>> {
                         let prefix = left_to_prefix_indices
                             .iter()
@@ -1683,6 +1893,9 @@ impl StoredRA {
     }
 
     fn iter<'a>(&'a self, tx: &'a SessionTx<'_>) -> Result<TupleIter<'a>> {
+        if let Some(rows) = self.scan(tx, self.storage.key_range(), &self.row_mappers(vec![])) {
+            return Ok(rows);
+        }
         let it = self.storage.scan_all(tx);
         Ok(if self.filters.is_empty() {
             Box::new(it)
@@ -1867,6 +2080,42 @@ impl TempStoreRA {
             None => false,
             Some(name) => *name == self.storage_key,
         };
+        if self.filters.is_empty() && left_to_prefix_indices.len() == self.bindings.len() {
+            if let Some(rows) = storage.whole_rows(scan_epoch) {
+                // Every column is given, so there is at most one row, and it adds nothing new.
+                // The same few strings tend to come again and again.
+                let mut known: FxHashMap<String, bool> = FxHashMap::default();
+                return Ok(Box::new(left_iter.filter_map_ok(move |mut tuple| {
+                    if let &[only] = left_to_prefix_indices.as_slice() {
+                        if let DataValue::Str(s) = &tuple[only] {
+                            let exists = match known.get(s.as_str()) {
+                                Some(exists) => *exists,
+                                None => {
+                                    let row = Tuple::from_iter([tuple[only].clone()]);
+                                    let exists = rows.get(&row).is_some();
+                                    if known.len() < MAX_KNOWN_KEYS {
+                                        known.insert(s.to_string(), exists);
+                                    }
+                                    exists
+                                }
+                            };
+                            return exists.then(|| {
+                                let found = tuple[only].clone();
+                                tuple.push(found);
+                                eliminate_from_tuple(tuple, &eliminate_indices)
+                            });
+                        }
+                    }
+                    let row: Tuple = left_to_prefix_indices
+                        .iter()
+                        .map(|i| tuple[*i].clone())
+                        .collect();
+                    let found = rows.get(&row)?;
+                    tuple.extend(found.iter().cloned());
+                    Some(eliminate_from_tuple(tuple, &eliminate_indices))
+                })));
+            }
+        }
         let mut skip_range_check = false;
         let it = left_iter
             .map_ok(move |tuple| {
@@ -2003,11 +2252,22 @@ impl Joiner {
 }
 
 impl RelAlgebra {
+    /// The number of tuples, if it can be told without going through them.
+    pub(crate) fn count_rows(&self, tx: &SessionTx<'_>) -> Result<Option<usize>> {
+        match self {
+            RelAlgebra::Stored(r) => r.count_rows(tx),
+            RelAlgebra::Reorder(r) => r.relation.count_rows(tx),
+            // Every rule body starts with the unit, so this is what a single relation looks like.
+            RelAlgebra::Join(r) if r.left.is_unit() => r.right.count_rows(tx),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn eliminate_temp_vars(&mut self, used: &BTreeSet<Symbol>) -> Result<()> {
         match self {
             RelAlgebra::Fixed(r) => r.do_eliminate_temp_vars(used),
             RelAlgebra::TempStore(_r) => Ok(()),
-            RelAlgebra::Stored(_v) => Ok(()),
+            RelAlgebra::Stored(r) => r.note_needed_columns(used),
             RelAlgebra::StoredWithValidity(_v) => Ok(()),
             RelAlgebra::Join(r) => r.do_eliminate_temp_vars(used),
             RelAlgebra::Reorder(r) => r.relation.eliminate_temp_vars(used),
@@ -2237,6 +2497,10 @@ impl InnerJoin {
         self.left.eliminate_temp_vars(&left)?;
         let mut right = used.clone();
         right.extend(self.joiner.right_keys.clone());
+        if let RelAlgebra::Stored(r) = &self.right {
+            // `materialized_join` merges equal rows, so rows must stay distinct.
+            right.extend(r.bindings[..r.storage.metadata.keys.len()].iter().cloned());
+        }
         self.right.eliminate_temp_vars(&right)?;
         Ok(())
     }
@@ -2346,7 +2610,13 @@ impl InnerJoin {
                         stores,
                     )
                 } else {
-                    self.materialized_join(tx, eliminate_indices, delta_rule, stores)
+                    self.materialized_join(
+                        tx,
+                        self.left.iter(tx, delta_rule, stores)?,
+                        eliminate_indices,
+                        delta_rule,
+                        stores,
+                    )
                 }
             }
             RelAlgebra::Stored(r) => {
@@ -2357,6 +2627,13 @@ impl InnerJoin {
                         &self.right.bindings_after_eliminate(),
                     )
                     .unwrap();
+                if self.left.is_unit() {
+                    let unit = Tuple::new();
+                    let rows = r.mapped_single_join(tx, &unit, &join_indices, &eliminate_indices);
+                    if let Some(rows) = rows {
+                        return Ok(rows);
+                    }
+                }
                 if join_is_prefix(&join_indices.1) {
                     r.prefix_join(
                         tx,
@@ -2365,7 +2642,21 @@ impl InnerJoin {
                         eliminate_indices,
                     )
                 } else {
-                    self.materialized_join(tx, eliminate_indices, delta_rule, stores)
+                    // Very often this is a condition like `category: 'file'`: one row on the left.
+                    let mut left = self.left.iter(tx, delta_rule, stores)?;
+                    let Some(first) = left.next().transpose()? else {
+                        return Ok(Box::new(iter::empty()));
+                    };
+                    match left.next() {
+                        None => Ok(r.single_join(tx, first, join_indices, eliminate_indices)),
+                        Some(second) => self.materialized_join(
+                            tx,
+                            Box::new([Ok(first), second].into_iter().chain(left)),
+                            eliminate_indices,
+                            delta_rule,
+                            stores,
+                        ),
+                    }
                 }
             }
             RelAlgebra::StoredWithValidity(r) => {
@@ -2384,7 +2675,13 @@ impl InnerJoin {
                         eliminate_indices,
                     )
                 } else {
-                    self.materialized_join(tx, eliminate_indices, delta_rule, stores)
+                    self.materialized_join(
+                        tx,
+                        self.left.iter(tx, delta_rule, stores)?,
+                        eliminate_indices,
+                        delta_rule,
+                        stores,
+                    )
                 }
             }
             RelAlgebra::Join(_)
@@ -2392,9 +2689,13 @@ impl InnerJoin {
             | RelAlgebra::Unification(_)
             | RelAlgebra::HnswSearch(_)
             | RelAlgebra::FtsSearch(_)
-            | RelAlgebra::LshSearch(_) => {
-                self.materialized_join(tx, eliminate_indices, delta_rule, stores)
-            }
+            | RelAlgebra::LshSearch(_) => self.materialized_join(
+                tx,
+                self.left.iter(tx, delta_rule, stores)?,
+                eliminate_indices,
+                delta_rule,
+                stores,
+            ),
             RelAlgebra::Reorder(_) => {
                 panic!("joining on reordered")
             }
@@ -2406,6 +2707,7 @@ impl InnerJoin {
     fn materialized_join<'a>(
         &'a self,
         tx: &'a SessionTx<'_>,
+        mut left_iter: TupleIter<'a>,
         eliminate_indices: BTreeSet<usize>,
         delta_rule: Option<&MagicSymbol>,
         stores: &'a BTreeMap<MagicSymbol, EpochStore>,
@@ -2417,7 +2719,6 @@ impl InnerJoin {
             .join_indices(&self.left.bindings_after_eliminate(), &right_bindings)
             .unwrap();
 
-        let mut left_iter = self.left.iter(tx, delta_rule, stores)?;
         let left_cache = match left_iter.next() {
             None => return Ok(Box::new(iter::empty())),
             Some(Err(err)) => return Err(err),

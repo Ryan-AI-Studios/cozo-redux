@@ -61,6 +61,16 @@ impl QueryLimiter {
     }
 }
 
+/// Freeing many rows takes a while, and the query need not wait for it.
+fn drop_stores(stores: BTreeMap<MagicSymbol, EpochStore>) {
+    #[cfg(feature = "rayon")]
+    if stores.values().any(|store| store.has_many_rows()) {
+        rayon::spawn(move || drop(stores));
+        return;
+    }
+    drop(stores);
+}
+
 impl<'a> SessionTx<'a> {
     pub(crate) fn stratified_magic_evaluate(
         &self,
@@ -75,10 +85,13 @@ impl<'a> SessionTx<'a> {
         for (stratum, cur_prog) in strata.iter().enumerate() {
             if stratum > 0 {
                 // remove stores that have outlived their usefulness!
-                stores.retain(|name, _| match store_lifetimes.get(name) {
-                    None => false,
-                    Some(n) => *n >= stratum,
-                });
+                let is_done = |name: &MagicSymbol| match store_lifetimes.get(name) {
+                    None => true,
+                    Some(n) => *n < stratum,
+                };
+                let (done, kept) = stores.into_iter().partition(|(name, _)| is_done(name));
+                stores = kept;
+                drop_stores(done);
                 trace!("{:?}", stores);
             }
             for (rule_name, rule_set) in cur_prog {
@@ -107,6 +120,7 @@ impl<'a> SessionTx<'a> {
             inner: Symbol::new(PROG_ENTRY, SourceSpan(0, 0)),
         };
         let ret_area = stores.remove(&entry_symbol).ok_or(NoEntryError)?;
+        drop_stores(stores);
         Ok((ret_area, early_return))
     }
     /// returns true if early return is activated
@@ -390,7 +404,19 @@ impl<'a> SessionTx<'a> {
         let should_check_limit = limiter.total.is_some() && rule_symb.is_prog_entry();
         let mut aggr_work: BTreeMap<Vec<DataValue>, Vec<Aggregation>> = BTreeMap::new();
 
-        for (rule_n, rule) in ruleset.iter().enumerate() {
+        let is_count = |aggr: &Option<(Aggregation, _)>| {
+            aggr.as_ref().is_some_and(|(aggr, _)| aggr.is_plain_count())
+        };
+        let count = match ruleset {
+            // With a limit, the row may have to be skipped, which is decided further down.
+            [rule] if !should_check_limit && rule.aggr.iter().all(is_count) => {
+                rule.relation.count_rows(self)?
+            }
+            _ => None,
+        };
+        let ruleset_to_run = if count.is_some() { &[] } else { ruleset };
+
+        for (rule_n, rule) in ruleset_to_run.iter().enumerate() {
             debug!(
                 "Calculation for normal aggr rule {:?}.{}",
                 rule_symb, rule_n
@@ -464,6 +490,9 @@ impl<'a> SessionTx<'a> {
                 .aggr
                 .iter()
                 .map(|a| {
+                    if let Some(count) = count {
+                        return Ok(DataValue::from(count as i64));
+                    }
                     let (aggr, args) = a.as_ref().unwrap();
                     let mut aggr = aggr.clone();
                     aggr.normal_init(args)?;

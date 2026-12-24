@@ -2061,3 +2061,66 @@ fn constant_first_key_gives_the_same_rows_wherever_it_is_written() {
         .to_string();
     assert!(plan.contains("stored_prefix_join"), "{plan}");
 }
+
+#[test]
+fn equality_filters_compare_like_the_operator() {
+    let db = DbInstance::default();
+    for (a, b, expected) in [
+        ("1", "1.0", true),
+        ("1.0", "1", true),
+        ("1", "2", false),
+        ("'a'", "'a'", true),
+        ("'1'", "1", false),
+        ("null", "null", true),
+        ("[1, 2]", "[1, 2]", true),
+    ] {
+        let rows = |script: String| db.run_default(&script).unwrap().rows;
+        let by_filter = rows(format!("r[x, y] <- [[{a}, {b}]] ?[x] := r[x, y], x == {b}"));
+        assert_eq!(by_filter.len(), expected as usize, "{a} == {b}");
+        let columns = rows(format!("r[x, y] <- [[{a}, {b}]] ?[x] := r[x, y], x == y"));
+        assert_eq!(columns.len(), expected as usize, "{a} == {b}");
+        let by_operator = rows(format!("?[x] := x = {a} == {b}"));
+        assert_eq!(by_operator[0][0], DataValue::from(expected));
+    }
+}
+
+#[test]
+fn counts_without_reading_agree_with_counts() {
+    let db = DbInstance::default();
+    let count = |script: &str| {
+        let rows = db.run_default(script).unwrap().rows;
+        rows[0].iter().map(|v| v.get_int().unwrap()).collect_vec()
+    };
+    db.run_default(":create t {a: Int, b: Int => c: Int?}")
+        .unwrap();
+    assert_eq!(count("?[count(a)] := *t{a}"), [0]);
+    db.run_default("?[a, b, c] <- [[1, 1, 1], [1, 2, null], [2, 1, 1]] :put t {a, b => c}")
+        .unwrap();
+    assert_eq!(count("?[count(a)] := *t{a}"), [3]);
+    assert_eq!(count("?[count(c), count(a)] := *t{a, c}"), [3, 3]);
+    assert_eq!(count("?[count_unique(a), count(a)] := *t{a}"), [2, 3]);
+    assert_eq!(count("?[count(b)] := *t{a: 1, b}"), [2]);
+    assert_eq!(count("?[count(a)] := *t{a} ?[count(b)] := *t{b}"), [6]);
+    assert_eq!(count("?[count(a)] := *t{a} :limit 1"), [3]);
+    let skipped = db.run_default("?[count(a)] := *t{a} :limit 5 :offset 1");
+    assert!(skipped.unwrap().rows.is_empty());
+    // Rows that differ only in a column that nothing uses still count.
+    assert_eq!(count("k[b] <- [[1]] ?[count(b)] := k[b], *t{b}"), [2]);
+}
+
+#[test]
+fn a_filter_sees_the_rows_that_do_not_join() {
+    let db = DbInstance::default();
+    db.run_default("?[a, b, t] <- [[1, 2, 'num'], [2, 'two', 'str']] :create r {a => b, t}")
+        .unwrap();
+    assert!(db.run_default("?[a] := *r{a, b, t: 'num'}, b > 1").is_err());
+}
+
+#[cfg(feature = "graph-algo")]
+#[test]
+fn the_last_bad_edge_is_reported() {
+    let db = DbInstance::default();
+    let script = "e[] <- [['a', 'b', 'first'], ['c', 'd', 'last'], ['e', 'f', 1]] ?[c, n] <~ CommunityDetectionLouvain(e[])";
+    let err = format!("{:?}", db.run_default(script).unwrap_err());
+    assert!(err.contains(r#"The value "last""#), "{err}");
+}

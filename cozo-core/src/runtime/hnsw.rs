@@ -15,8 +15,8 @@ use crate::parse::sys::HnswDistance;
 use crate::runtime::hnsw_create_stats;
 use crate::runtime::relation::{decode_tuple_from_kv, RelationHandle};
 use crate::runtime::transact::SessionTx;
-use crate::utils::simd;
-use crate::{DataValue, SourceSpan};
+use crate::utils::{simd, swap_option_result};
+use crate::{DataValue, Num, RowMapperFactory, SourceSpan};
 use itertools::Itertools;
 use miette::{ensure, miette, Result};
 use ordered_float::OrderedFloat;
@@ -27,6 +27,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smartstring::{LazyCompact, SmartString};
 use std::cmp::{max, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -1565,7 +1567,7 @@ impl<'a> SessionTx<'a> {
             (Vector::F64(v), VecElementType::F32) => Vector::F32(v.mapv(|x| x as f32)),
         };
 
-        if let Some(ret) = self.hnsw_exact_knn(&q, config, filter_bytecode, stack)? {
+        if let Some(ret) = self.hnsw_exact_knn(&q, config, filter_bytecode)? {
             return Ok(ret);
         }
 
@@ -2099,6 +2101,107 @@ impl RawVectors {
 /// so up to this many rows per unit of `ef` it is faster to compare the query with every row.
 const EXACT_SEARCH_ROWS_PER_EF: usize = 500;
 
+/// The `k` smallest distances that any thread of an exact search has found so far.
+struct NearestDistances {
+    k: usize,
+    distances: Mutex<BinaryHeap<OrderedFloat<f64>>>,
+    /// The bits of the largest of them, once there are `k`.
+    worst: AtomicU64,
+}
+
+impl NearestDistances {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            distances: Default::default(),
+            worst: AtomicU64::new(f64::NAN.to_bits()),
+        }
+    }
+
+    /// Whether `k` rows are nearer than this. A row at the same distance as the worst of them may
+    /// still belong to the result, because the threads do not go through the rows in order.
+    fn rule_out(&self, distance: f64) -> bool {
+        // No number is above NaN in this order, so nothing is ruled out at first.
+        OrderedFloat(distance) > OrderedFloat(f64::from_bits(self.worst.load(Ordering::Relaxed)))
+    }
+
+    fn add(&self, distance: f64) {
+        let mut distances = self
+            .distances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        distances.push(OrderedFloat(distance));
+        if distances.len() > self.k {
+            distances.pop();
+        }
+        if distances.len() == self.k {
+            if let Some(worst) = distances.peek() {
+                self.worst.store(worst.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Turns the rows of one part of the relation into its nearest ones: at least the `k` nearest of
+/// the part, each followed by its distance, in the order of the rows.
+fn exact_search_mappers(
+    q: &Vector,
+    config: &HnswSearch,
+    filter_bytecode: &Option<(Vec<Bytecode>, SourceSpan)>,
+    field: usize,
+) -> RowMapperFactory {
+    let shared = Arc::new((q.clone(), config.clone(), filter_bytecode.clone()));
+    let nearest = Arc::new(NearestDistances::new(config.k));
+    Arc::new(move || {
+        let shared = shared.clone();
+        let nearest = nearest.clone();
+        let columns = &shared.1.base_handle.metadata;
+        let n_keys = columns.keys.len();
+        let cache = VectorCache::new(shared.1.manifest.distance);
+        let mut raw =
+            RawVectors::new(field >= n_keys && field + 1 == n_keys + columns.non_keys.len());
+        let mut stack = vec![];
+        Box::new(move |key, val| {
+            let (q, config, filter_bytecode) = &*shared;
+            // Few rows get into the result, so decode a row only if it does.
+            let mut tuple = None;
+            let distance = match (q, raw.read(val)) {
+                (Vector::F32(q), Some(vector)) if q.len() == vector.len() => match q.as_slice() {
+                    Some(q) => f32_distance(config.manifest.distance, q, vector),
+                    None => bail!("Invalid query vector slice"),
+                },
+                _ => {
+                    let decoded = decode_tuple_from_kv(key, val, None)?;
+                    let Some(DataValue::Vec(vector)) = decoded.get(field) else {
+                        return Ok(None);
+                    };
+                    raw.learn(val, vector);
+                    let distance = cache.dist(q, vector)?;
+                    tuple = Some(decoded);
+                    distance
+                }
+            };
+            if nearest.rule_out(distance) || config.radius.is_some_and(|r| distance > r) {
+                return Ok(None);
+            }
+            let mut tuple = match tuple {
+                Some(tuple) => tuple,
+                None => decode_tuple_from_kv(key, val, None)?,
+            };
+            let key = (tuple[..n_keys].to_vec().into(), field, -1);
+            hnsw_add_bindings(config, &key, distance, &mut tuple)?;
+            if let Some((code, span)) = filter_bytecode {
+                if !eval_bytecode_pred(code, &tuple, &mut stack, *span)? {
+                    return Ok(None);
+                }
+            }
+            nearest.add(distance);
+            tuple.push(DataValue::Num(Num::Float(distance)));
+            Ok(Some(tuple))
+        })
+    })
+}
+
 impl SessionTx<'_> {
     /// Answer a search by comparing the query with every row, if that is the cheaper way.
     fn hnsw_exact_knn(
@@ -2106,7 +2209,6 @@ impl SessionTx<'_> {
         q: &Vector,
         config: &HnswSearch,
         filter_bytecode: &Option<(Vec<Bytecode>, SourceSpan)>,
-        stack: &mut Vec<DataValue>,
     ) -> Result<Option<Vec<Tuple>>> {
         let manifest = &config.manifest;
         let &[field] = manifest.vec_fields.as_slice() else {
@@ -2127,56 +2229,34 @@ impl SessionTx<'_> {
             return Ok(None);
         }
 
-        let cache = VectorCache::new(manifest.distance);
-        let mut raw = RawVectors::new(
-            field >= columns.keys.len() && field + 1 == columns.keys.len() + columns.non_keys.len(),
-        );
+        let mappers = exact_search_mappers(q, config, filter_bytecode, field);
+        let base = &config.base_handle;
+        let (lower, upper) = base.key_range();
+        let candidates = match base.scan_map(self, (&lower, &upper), true, mappers.clone()) {
+            Some(candidates) => candidates,
+            None => {
+                let mut map = mappers();
+                Box::new(base.scan_all_raw(self).filter_map(move |row| {
+                    swap_option_result(row.and_then(|(key, val)| map(&key, &val)))
+                }))
+            }
+        };
         let mut hits: BinaryHeap<ExactHit> = BinaryHeap::new();
-        for (position, row) in config.base_handle.scan_all_raw(self).enumerate() {
-            let (key, val) = row?;
-            // Few rows get into the result, so decode a row only if it does.
-            let mut tuple = None;
-            let distance = match (q, raw.read(&val)) {
-                (Vector::F32(q), Some(vector)) if q.len() == vector.len() => match q.as_slice() {
-                    Some(q) => f32_distance(manifest.distance, q, vector),
-                    None => bail!("Invalid query vector slice"),
-                },
-                _ => {
-                    let decoded = decode_tuple_from_kv(&key, &val, None)?;
-                    let Some(DataValue::Vec(vector)) = decoded.get(field) else {
-                        continue;
-                    };
-                    raw.learn(&val, vector);
-                    let distance = cache.dist(q, vector)?;
-                    tuple = Some(decoded);
-                    distance
-                }
+        for (position, candidate) in candidates.enumerate() {
+            let mut tuple = candidate?;
+            let distance = match tuple.pop() {
+                Some(DataValue::Num(Num::Float(distance))) => OrderedFloat(distance),
+                _ => bail!("the exact search has lost a distance"),
             };
-            let is_near_enough = hits.len() < config.k
-                || hits
-                    .peek()
-                    .is_some_and(|worst| OrderedFloat(distance) < worst.distance);
-            if !is_near_enough || config.radius.is_some_and(|r| distance > r) {
-                continue;
-            }
-            let mut tuple = match tuple {
-                Some(tuple) => tuple,
-                None => decode_tuple_from_kv(&key, &val, None)?,
-            };
-            let key = (tuple[..columns.keys.len()].to_vec().into(), field, -1);
-            hnsw_add_bindings(config, &key, distance, &mut tuple)?;
-            if let Some((code, span)) = filter_bytecode {
-                if !eval_bytecode_pred(code, &tuple, stack, *span)? {
-                    continue;
+            if hits.len() < config.k || hits.peek().is_some_and(|worst| distance < worst.distance) {
+                hits.push(ExactHit {
+                    distance,
+                    position,
+                    tuple,
+                });
+                if hits.len() > config.k {
+                    hits.pop();
                 }
-            }
-            hits.push(ExactHit {
-                distance: OrderedFloat(distance),
-                position,
-                tuple,
-            });
-            if hits.len() > config.k {
-                hits.pop();
             }
         }
         let hits = hits.into_sorted_vec();

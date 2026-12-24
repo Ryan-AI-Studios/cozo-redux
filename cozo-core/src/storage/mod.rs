@@ -6,6 +6,8 @@
  * You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+use std::sync::Arc;
+
 use miette::Result;
 
 use crate::data::tuple::Tuple;
@@ -21,10 +23,21 @@ pub mod newrocks;
 pub(crate) mod rocks;
 #[cfg(feature = "storage-sqlite")]
 pub(crate) mod sqlite;
+#[cfg(feature = "storage-sqlite")]
+mod sqlite_scan;
 pub(crate) mod temp;
 #[cfg(feature = "storage-tikv")]
 pub(crate) mod tikv;
 // pub(crate) mod re;
+
+/// Turns the key and the value of a stored row into a tuple, or into `None` to leave it out.
+pub type RowMapper = Box<dyn FnMut(&[u8], &[u8]) -> Result<Option<Tuple>> + Send>;
+
+/// Makes the [`RowMapper`]s for a scan. Each one gets the rows of one part of the range, in order.
+pub type RowMapperFactory = Arc<dyn Fn() -> RowMapper + Send + Sync>;
+
+/// See [`StoreTx::read_lock`].
+pub trait ReadLock {}
 
 /// Swappable storage trait for Cozo's storage engine
 pub trait Storage<'s>: Send + Sync + Clone {
@@ -159,6 +172,36 @@ pub trait StoreTx<'s>: Sync {
     ) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>
     where
         's: 'a;
+
+    /// Scan on a range and pass each row through a mapper, possibly on several threads.
+    /// The results come in the order of the keys.
+    ///
+    /// If `needs_values` is `false`, then the mapper may get an empty slice for each value.
+    ///
+    /// `None` if the engine has no faster way than [`range_scan`](Self::range_scan).
+    fn range_scan_map<'a>(
+        &'a self,
+        _lower: &[u8],
+        _upper: &[u8],
+        _needs_values: bool,
+        _mappers: RowMapperFactory,
+    ) -> Option<Box<dyn Iterator<Item = Result<Tuple>> + 'a>>
+    where
+        's: 'a,
+    {
+        None
+    }
+
+    /// Hold the lock that a read needs until the returned value is dropped.
+    ///
+    /// `None` if the engine has no such lock. For those that take one for each read, this makes
+    /// many small reads cheaper. They work without it as well.
+    fn read_lock<'a>(&'a self) -> Option<Box<dyn ReadLock + 'a>>
+    where
+        's: 'a,
+    {
+        None
+    }
 
     /// Return the number of rows in the range.
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>

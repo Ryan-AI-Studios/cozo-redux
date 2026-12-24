@@ -296,11 +296,15 @@ pub(crate) fn op_coalesce(args: &[DataValue]) -> Result<DataValue> {
 
 define_op!(OP_EQ, 2, false);
 pub(crate) fn op_eq(args: &[DataValue]) -> Result<DataValue> {
-    Ok(DataValue::from(match (&args[0], &args[1]) {
+    Ok(DataValue::from(is_equal(&args[0], &args[1])))
+}
+
+pub(crate) fn is_equal(a: &DataValue, b: &DataValue) -> bool {
+    match (a, b) {
         (DataValue::Num(Num::Float(f)), DataValue::Num(Num::Int(i)))
         | (DataValue::Num(Num::Int(i)), DataValue::Num(Num::Float(f))) => *i as f64 == *f,
         (a, b) => a == b,
-    }))
+    }
 }
 
 define_op!(OP_IS_UUID, 1, false);
