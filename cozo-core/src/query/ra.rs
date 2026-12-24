@@ -24,6 +24,7 @@ use smartstring::SmartString;
 use thiserror::Error;
 
 use crate::data::expr::{compute_bounds, eval_bytecode, eval_bytecode_pred, Bytecode, Expr};
+use crate::data::memcmp::MemCmpEncoder;
 use crate::data::program::{FtsSearch, HnswSearch, MagicSymbol};
 use crate::data::relation::{ColType, NullableColType};
 use crate::data::symb::Symbol;
@@ -35,7 +36,7 @@ use crate::runtime::relation::{decode_needed_columns, decode_tuple_from_kv, Rela
 use crate::runtime::temp_store::EpochStore;
 use crate::runtime::transact::SessionTx;
 use crate::utils::swap_option_result;
-use crate::RowMapperFactory;
+use crate::{RowLookup, RowLookupFactory, RowMapperFactory, StoreTx};
 
 pub(crate) enum RelAlgebra {
     Fixed(InlineFixedRA),
@@ -681,6 +682,7 @@ impl RelAlgebra {
                     right,
                     joiner,
                     to_eliminate,
+                    is_last_read: false,
                     span,
                 }));
                 if !remaining.is_empty() {
@@ -764,6 +766,7 @@ impl RelAlgebra {
                 right_keys,
             },
             to_eliminate: Default::default(),
+            is_last_read: false,
             span,
         }))
     }
@@ -1475,6 +1478,65 @@ fn with_read_lock<'a>(tx: &'a SessionTx<'_>, left_iter: TupleIter<'a>) -> TupleI
     }))
 }
 
+/// What each thread of a join with a stored relation needs to know.
+struct LookupPlan {
+    relation: [u8; 8],
+    /// The columns of the left side that the keys start with.
+    prefix: Vec<usize>,
+    /// What follows after the prefix in the first key of the range, and in the key after its end.
+    ends: [Vec<u8>; 2],
+    /// Columns of the left side and of the relation that must be equal, and that the range does
+    /// not take care of.
+    equal: Vec<(usize, usize)>,
+    needed: Option<Arc<[bool]>>,
+    filters: Vec<(Vec<Bytecode>, SourceSpan)>,
+    /// Columns of the left side and of the relation that the result consists of.
+    kept: [Vec<usize>; 2],
+}
+
+struct PlannedLookup {
+    plan: Arc<LookupPlan>,
+    stack: Vec<DataValue>,
+}
+
+impl RowLookup for PlannedLookup {
+    fn range(&mut self, left: &[DataValue]) -> (Vec<u8>, Vec<u8>) {
+        let mut lower = self.plan.relation.to_vec();
+        for i in &self.plan.prefix {
+            lower.encode_datavalue(&left[*i]);
+        }
+        let mut upper = lower.clone();
+        lower.extend(&self.plan.ends[0]);
+        upper.extend(&self.plan.ends[1]);
+        (lower, upper)
+    }
+
+    fn join(&mut self, left: &[DataValue], key: &[u8], val: &[u8]) -> Result<Option<Tuple>> {
+        let plan = &*self.plan;
+        let mut row = match &plan.needed {
+            Some(needed) => decode_needed_columns(key, val, needed)?,
+            None => decode_tuple_from_kv(key, val, None)?,
+        };
+        if plan.equal.iter().any(|(l, r)| left[*l] != row[*r]) {
+            return Ok(None);
+        }
+        for (code, span) in &plan.filters {
+            if !eval_bytecode_pred(code, &row, &mut self.stack, *span)? {
+                return Ok(None);
+            }
+        }
+        let [kept_left, kept_right] = &plan.kept;
+        let mut ret = Tuple::with_capacity(kept_left.len() + kept_right.len());
+        ret.extend(kept_left.iter().map(|i| left[*i].clone()));
+        ret.extend(
+            kept_right
+                .iter()
+                .map(|i| std::mem::replace(&mut row[*i], DataValue::Null)),
+        );
+        Ok(Some(ret))
+    }
+}
+
 impl StoredRA {
     fn note_needed_columns(&mut self, used: &BTreeSet<Symbol>) -> Result<()> {
         let mut used = used.clone();
@@ -1690,14 +1752,63 @@ impl StoredRA {
         })
     }
 
+    /// `equal` has the joined columns of the left side and of this relation.
+    fn lookups(
+        &self,
+        left_width: usize,
+        left_to_prefix_indices: &[usize],
+        equal: Vec<(usize, usize)>,
+        eliminate_indices: &BTreeSet<usize>,
+    ) -> RowLookupFactory {
+        let keys = &self.bindings[..self.storage.metadata.keys.len()];
+        let encode = |values: &[DataValue]| {
+            let mut ret = vec![];
+            for val in values {
+                ret.encode_datavalue(val);
+            }
+            ret
+        };
+        let (ends, equal) = match keys.get(left_to_prefix_indices.len()..) {
+            // The whole key is given, and the next possible one is longer by a zero.
+            None | Some([]) => ([vec![], vec![0]], equal),
+            Some(rest) => {
+                let (lower, mut upper) = compute_bounds(&self.filters, rest).unwrap_or_default();
+                upper.push(DataValue::Bot);
+                ([encode(&lower), encode(&upper)], vec![])
+            }
+        };
+        let kept = |columns: std::ops::Range<usize>| {
+            let start = columns.start;
+            let kept = columns.filter(|i| !eliminate_indices.contains(i));
+            kept.map(|i| i - start).collect_vec()
+        };
+        let width = left_width + self.bindings.len();
+        let prefix = left_to_prefix_indices.iter().take(keys.len());
+        let plan = Arc::new(LookupPlan {
+            relation: self.storage.id.0.to_be_bytes(),
+            prefix: prefix.copied().collect(),
+            ends,
+            equal,
+            needed: self.needed.clone(),
+            filters: self.filters_bytecodes.clone(),
+            kept: [kept(0..left_width), kept(left_width..width)],
+        });
+        Arc::new(move || {
+            Box::new(PlannedLookup {
+                plan: plan.clone(),
+                stack: vec![],
+            })
+        })
+    }
+
     fn prefix_join<'a>(
         &'a self,
         tx: &'a SessionTx<'_>,
+        left_width: usize,
         left_iter: TupleIter<'a>,
         (left_join_indices, right_join_indices): (Vec<usize>, Vec<usize>),
         eliminate_indices: BTreeSet<usize>,
     ) -> Result<TupleIter<'a>> {
-        let left_iter = with_read_lock(tx, left_iter);
         let mut right_invert_indices = right_join_indices.iter().enumerate().collect_vec();
         right_invert_indices.sort_by_key(|(_, b)| **b);
         let left_to_prefix_indices = right_invert_indices
@@ -1706,7 +1817,25 @@ impl StoredRA {
             .collect_vec();
 
         let key_len = self.storage.metadata.keys.len();
-        if left_to_prefix_indices.len() >= key_len {
+        let is_point = left_to_prefix_indices.len() >= key_len;
+        let mut left_iter = left_iter;
+        // If only keys are needed, a point lookup can remember which ones there are instead.
+        if !self.storage.is_temp && (!is_point || self.needs_values()) {
+            let equal = left_join_indices.iter().zip(&right_join_indices);
+            let lookups = self.lookups(
+                left_width,
+                &left_to_prefix_indices,
+                equal.map(|(l, r)| (*l, *r)).collect(),
+                &eliminate_indices,
+            );
+            let needs_values = self.needs_values();
+            match tx.store_tx.lookup_join(left_iter, needs_values, lookups) {
+                Ok(rows) => return Ok(rows),
+                Err(left) => left_iter = left,
+            }
+        }
+        let left_iter = with_read_lock(tx, left_iter);
+        if is_point {
             return self.point_lookup_join(
                 tx,
                 left_iter,
@@ -1718,7 +1847,6 @@ impl StoredRA {
             );
         }
 
-        let mappers = self.row_mappers(vec![]);
         let mut skip_range_check = false;
         // In some cases, maybe we can stop as soon as we get one result?
         let it = left_iter
@@ -1737,11 +1865,7 @@ impl StoredRA {
                     if !l_bound.iter().all(|v| *v == DataValue::Null)
                         || !u_bound.iter().all(|v| *v == DataValue::Bot)
                     {
-                        let range = self.storage.prefix_key_range(&prefix, &l_bound, &u_bound);
-                        if let Some(rows) = self.scan(tx, range, &mappers) {
-                            return Left(Left(join_rows(tuple, rows)));
-                        }
-                        return Left(Right(
+                        return Left(
                             self.storage
                                 .scan_bounded_prefix(tx, &prefix, &l_bound, &u_bound)
                                 .map(move |res_found| -> Result<Option<Tuple>> {
@@ -1756,14 +1880,10 @@ impl StoredRA {
                                     Ok(Some(ret))
                                 })
                                 .filter_map(swap_option_result),
-                        ));
+                        );
                     }
                 }
                 skip_range_check = true;
-                let range = self.storage.prefix_key_range(&prefix, &[], &[]);
-                if let Some(rows) = self.scan(tx, range, &mappers) {
-                    return Left(Left(join_rows(tuple, rows)));
-                }
                 Right(
                     self.storage
                         .scan_prefix(tx, &prefix)
@@ -2280,6 +2400,17 @@ impl RelAlgebra {
         }
     }
 
+    /// To be called on a rule that is evaluated once, and after which the transaction ends.
+    pub(crate) fn note_last_read(&mut self) {
+        match self {
+            RelAlgebra::Reorder(r) => r.relation.note_last_read(),
+            RelAlgebra::Filter(r) => r.parent.note_last_read(),
+            RelAlgebra::Unification(r) => r.parent.note_last_read(),
+            RelAlgebra::Join(r) => r.is_last_read = true,
+            _ => {}
+        }
+    }
+
     fn eliminate_set(&self) -> Option<&BTreeSet<Symbol>> {
         match self {
             RelAlgebra::Fixed(r) => Some(&r.to_eliminate),
@@ -2474,7 +2605,28 @@ pub(crate) struct InnerJoin {
     pub(crate) right: RelAlgebra,
     pub(crate) joiner: Joiner,
     pub(crate) to_eliminate: BTreeSet<Symbol>,
+    /// After the last row of this join, the transaction reads nothing more.
+    pub(crate) is_last_read: bool,
     pub(crate) span: SourceSpan,
+}
+
+/// The rows of a join with [`InnerJoin::is_last_read`].
+struct LastRead<'a, 's> {
+    rows: Option<TupleIter<'a>>,
+    store_tx: &'a (dyn StoreTx<'s> + 's),
+}
+
+impl Iterator for LastRead<'_, '_> {
+    type Item = Result<Tuple>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.rows.as_mut()?.next();
+        if next.is_none() {
+            self.rows = None;
+            self.store_tx.end_reads();
+        }
+        next
+    }
 }
 
 impl InnerJoin {
@@ -2576,6 +2728,22 @@ impl InnerJoin {
         delta_rule: Option<&MagicSymbol>,
         stores: &'a BTreeMap<MagicSymbol, EpochStore>,
     ) -> Result<TupleIter<'a>> {
+        let rows = self.joined_rows(tx, delta_rule, stores)?;
+        Ok(if self.is_last_read {
+            Box::new(LastRead {
+                rows: Some(rows),
+                store_tx: &*tx.store_tx,
+            })
+        } else {
+            rows
+        })
+    }
+    fn joined_rows<'a>(
+        &'a self,
+        tx: &'a SessionTx<'_>,
+        delta_rule: Option<&MagicSymbol>,
+        stores: &'a BTreeMap<MagicSymbol, EpochStore>,
+    ) -> Result<TupleIter<'a>> {
         let bindings = self.bindings();
         let eliminate_indices = get_eliminate_indices(&bindings, &self.to_eliminate);
         match &self.right {
@@ -2637,6 +2805,7 @@ impl InnerJoin {
                 if join_is_prefix(&join_indices.1) {
                     r.prefix_join(
                         tx,
+                        self.left.bindings_after_eliminate().len(),
                         self.left.iter(tx, delta_rule, stores)?,
                         join_indices,
                         eliminate_indices,

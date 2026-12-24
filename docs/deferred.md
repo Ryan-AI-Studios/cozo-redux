@@ -41,9 +41,10 @@ None open. D-HYG-01 (uncommitted post-Codex remediations) closed when those chan
 | D-030-01 | low | Row-at-a-time changes can leave a vector without a way in | 3 of 12,548 after 50 replaced rows. The exact search finds them anyway; the link search (large or filtered indexes) does not. `::hnsw create` links all of them. | future |
 | D-030-02 | low | A whole-relation read that needs all columns costs two lookups per row on SQLite | Mostly hidden by track 031 (several connections, key-only reads from the index). A `WITHOUT ROWID` table would avoid the second lookup but changes the on-disk format, which is not worth the risk to existing files. | — |
 | D-030-03 | low | `x in [...]` and constants on later columns still read the whole relation | Only `=` with a string on the first column is moved forward. Since track 031 the read runs on several connections (all links to one target: 1,039 ms to 49 ms). `*rel{col: $x}` with an `::index` on `col` is faster still. | future |
-| D-031-01 | low | Row-by-row joins run on one connection | `*node{id: src}, *edge{source: src}` over all nodes takes 0.76 s on the Ledgerful store. Splitting the left side between connections would help. | future |
+| D-031-01 | — | Row-by-row joins run on one connection | **Closed** by **032**: the lookups run on several connections (496 ms to 82 ms on the Ledgerful store). | **032** |
 | D-031-02 | — | A filter on the first key column can miss rows with unusual numbers | **Closed** in 0.9.1. The bounds of a filter now contain every number that the filter treats as equal (`with_equal_numbers` in `data/expr.rs`). | — |
 | D-031-03 | low | Order filters on lists that contain vectors, JSON or validities | `a >= [vec([1])]` on a key column: those types have a different place in the order of the keys than in the order of values, so rows can be missed. Found by reading the code, not seen in use. | future |
+| D-032-01 | low | Rows that a join gives several times are only removed at the end | The risk query makes 341,000 rows out of which 23,000 are different, and collecting them takes most of its 387 ms. The file is not locked meanwhile. | future |
 
 ## From the Ledgerful handoff (2026-12-23)
 

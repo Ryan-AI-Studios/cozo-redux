@@ -6,7 +6,7 @@ Consumer of this fork: **Ledgerful** (`C:\dev\ledgerful`) git-deps CozoDB-redux 
 
 ## Active Tracks
 
-HNSW / create-speed **spikes**. **021 keep/kill is the authority** for 022–028. **023** KEEP (create-wide cache; 14k create 19.9→12.6 min). **025** measured skip-drop: **KILL** (B2 recall@10 vs A = 0.54; 16.0 min > A 11.9 min). **026** measured knobs: **KILL** a faster Ledgerful preset (stay `m:16`, `ef_construction:100`). **027** **KILL** construction-PQ (dist 14.55% of create; `train_pq` 20 s post-hoc). **029** KEEP chunked parent-tuple k-NN (SQLite sequential). Spikes **021–029** complete. **030** builds the index in memory (create 346.8 s→2.8 s on a real store) and searches small indexes exactly. **031** reads long SQLite ranges on several connections, counts without reading rows and decodes only the needed columns. Next free ID: **032**. Do not implement 022 / 024 / 028.
+HNSW / create-speed **spikes**. **021 keep/kill is the authority** for 022–028. **023** KEEP (create-wide cache; 14k create 19.9→12.6 min). **025** measured skip-drop: **KILL** (B2 recall@10 vs A = 0.54; 16.0 min > A 11.9 min). **026** measured knobs: **KILL** a faster Ledgerful preset (stay `m:16`, `ef_construction:100`). **027** **KILL** construction-PQ (dist 14.55% of create; `train_pq` 20 s post-hoc). **029** KEEP chunked parent-tuple k-NN (SQLite sequential). Spikes **021–029** complete. **030** builds the index in memory (create 346.8 s→2.8 s on a real store) and searches small indexes exactly. **031** reads long SQLite ranges on several connections, counts without reading rows and decodes only the needed columns. **032** does the same for row-by-row joins and gives up the shared lock after the last read. Next free ID: **033**. Do not implement 022 / 024 / 028.
 
 | Track ID | Status | Objective | Folder |
 | :--- | :--- | :--- | :--- |
@@ -21,6 +21,7 @@ HNSW / create-speed **spikes**. **021 keep/kill is the authority** for 022–028
 | **029** | Completed | Track 009 Phase 3: parallel KNN across parent tuples (`SessionTx::hnsw_knn`; **D-009-01**) | [track029-parallel-knn-parent-tuples](track029-parallel-knn-parent-tuples/) |
 | **030** | Completed | Speed and accuracy of what Ledgerful runs: in-memory create, exact search, Louvain totals, leading-key binding, index bookkeeping fixes | [track030-ledgerful-speed-accuracy](track030-ledgerful-speed-accuracy/) |
 | **031** | Completed | Whole-relation reads on SQLite: parallel scans, count without reading, needed columns only, shared search bound, sorted-list intermediate results | [track031-parallel-scans](track031-parallel-scans/) |
+| **032** | Completed | Row-by-row joins on SQLite: lookups on several connections, shared lock given up after the last read | [track032-parallel-joins](track032-parallel-joins/) |
 
 Engine files: `cozo-core/src/runtime/hnsw.rs` and `hnsw_bulk.rs`. Create path: `create_hnsw_index` → `hnsw_bulk_create`, or per-tuple `hnsw_put` for indexes it does not cover.
 

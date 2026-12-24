@@ -8,6 +8,7 @@
 
 use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use ::sqlite::Connection;
@@ -16,11 +17,12 @@ use either::{Either, Left, Right};
 use miette::{miette, IntoDiagnostic, Result};
 use sqlite::{ConnectionThreadSafe, State, Statement};
 
-use crate::data::tuple::{check_key_for_validity, Tuple};
+use crate::data::tuple::{check_key_for_validity, Tuple, TupleIter};
 use crate::data::value::ValidityTs;
 use crate::runtime::relation::{decode_tuple_from_kv, extend_tuple_from_v};
+use crate::storage::sqlite_join::LookupJoin;
 use crate::storage::sqlite_scan::{self, MappedScan};
-use crate::storage::{ReadLock, RowMapperFactory, Storage, StoreTx};
+use crate::storage::{ReadLock, RowLookupFactory, RowMapperFactory, Storage, StoreTx};
 use crate::utils::swap_option_result;
 
 /// How long a connection waits for a lock held by another process (or by another `Db` on the
@@ -126,6 +128,7 @@ impl<'s> Storage<'s> for SqliteStorage {
                 Mutex::new(None),
             ],
             range_stmts: Default::default(),
+            has_helped_join: AtomicBool::new(false),
             committed: false,
         })
     }
@@ -162,6 +165,8 @@ pub struct SqliteTx<'a> {
     /// Prepared `RANGE_QUERY` and `KEY_RANGE_QUERY` statements that no scan is using at the
     /// moment.
     range_stmts: [Mutex<Vec<Statement<'a>>>; 2],
+    /// Only one join at a time is read by several connections.
+    has_helped_join: AtomicBool,
     committed: bool,
 }
 
@@ -206,6 +211,10 @@ impl Drop for SqliteTx<'_> {
 impl<'s> SqliteTx<'s> {
     pub(super) fn storage(&self) -> &SqliteStorage {
         self.storage
+    }
+
+    pub(super) fn has_helped_join(&self) -> &AtomicBool {
+        &self.has_helped_join
     }
 
     pub(super) fn is_write(&self) -> bool {
@@ -383,7 +392,7 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         's: 'a,
     {
         match self.range_iter(lower, upper) {
-            Ok(statement) => Box::new(TupleIter(statement)),
+            Ok(statement) => Box::new(RangeIter(statement)),
             Err(err) => Box::new(iter::once(Err(err))),
         }
     }
@@ -409,6 +418,23 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         })
     }
 
+    fn lookup_join<'a>(
+        &'a self,
+        left: TupleIter<'a>,
+        needs_values: bool,
+        lookups: RowLookupFactory,
+    ) -> std::result::Result<TupleIter<'a>, TupleIter<'a>>
+    where
+        's: 'a,
+    {
+        let query = if needs_values {
+            RANGE_QUERY
+        } else {
+            KEY_RANGE_QUERY
+        };
+        Ok(Box::new(LookupJoin::new(self, left, query, lookups)))
+    }
+
     fn read_lock<'a>(&'a self) -> Option<Box<dyn ReadLock + 'a>>
     where
         's: 'a,
@@ -418,6 +444,20 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         let mut stmt = self.range_stmt(KEY_RANGE_QUERY, &[], &[u8::MAX]).ok()?;
         stmt.next_row(|_, _| Ok(())).ok()??;
         Some(Box::new(stmt))
+    }
+
+    fn end_reads(&self) {
+        if self.is_write() {
+            return;
+        }
+        // A statement that has found a row keeps the shared lock until its next use, and the
+        // lookup of a relation at the start of a query is one.
+        for idx in [GET_QUERY, EXISTS_QUERY] {
+            if let Some(stmt) = self.stmts[idx].lock().unwrap().as_mut() {
+                // Fails only with the error of its last step, which has been reported.
+                let _ = stmt.reset();
+            }
+        }
     }
 
     fn range_skip_scan_tuple<'a>(
@@ -527,9 +567,9 @@ impl Drop for RangeStmt<'_, '_> {
     }
 }
 
-struct TupleIter<'l, 's>(RangeStmt<'l, 's>);
+struct RangeIter<'l, 's>(RangeStmt<'l, 's>);
 
-impl Iterator for TupleIter<'_, '_> {
+impl Iterator for RangeIter<'_, '_> {
     type Item = Result<Tuple>;
 
     fn next(&mut self) -> Option<Self::Item> {

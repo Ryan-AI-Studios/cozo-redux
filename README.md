@@ -53,7 +53,7 @@ This fork is actively maintained for production use. Key changes since upstream:
 * **Search Performance** — parallel FTS sort and batched HNSW distance computation (Track 009); chunked parallel parent-tuple k-NN on concurrent-read-safe backends (Track 029; SQLite sequential).
 * **In-memory HNSW build** — `::hnsw create` builds the index in memory and then writes it (Track 030).
 * **Exact vector search** — compares the query with every row when that is cheaper than following the index (Track 030).
-* **Parallel SQLite reads** — long scans use up to eight connections, counts do not read rows, and unused columns are not decoded (Track 031).
+* **Parallel SQLite reads** — long scans (Track 031) and row-by-row joins (Track 032) use up to eight connections each, counts do not read rows, and unused columns are not decoded.
 * **Dependency Modernization** — `lz4_flex`, `tokio`, `web-time`, `postcard`, fjall, pyo3 0.29, tikv-client 0.4, and security tooling (Tracks 001–005, 015–020).
 
 CozoScript `::hnsw create` and default exact-L2 search stay compatible. **0.8.1-redux** replaced `sled` with `fjall` (incompatible on-disk format) and upgraded pyo3 / tikv-client — see [BREAKING.md](BREAKING.md). **0.8.2-redux** and **0.9.0-redux** have no further storage-format break; notes are in [RELEASES.md](RELEASES.md).

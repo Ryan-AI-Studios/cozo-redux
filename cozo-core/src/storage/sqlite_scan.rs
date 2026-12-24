@@ -46,7 +46,7 @@ const MIN_PARTS: usize = 8;
 const MAX_PARTS: usize = 256;
 /// How many parts per helper may be read ahead of the one that is being consumed.
 const PARTS_AHEAD: usize = 3;
-const BATCH_ROWS: usize = 256;
+pub(super) const BATCH_ROWS: usize = 256;
 
 /// Rows in a key range, each passed through a [`RowMapper`].
 pub(super) struct MappedScan<'l, 's> {
@@ -193,6 +193,49 @@ const COUNT_FEW_LIMIT: usize = 10_000;
 const COUNT_FEW: &str =
     "select count(*) from (select 1 from cozo where k >= ? and k < ? limit 10000);";
 
+pub(super) fn helper_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_HELPERS)
+}
+
+/// In WAL mode, others can commit during a scan, so several connections could see different data.
+pub(super) fn is_wal(tx: &SqliteTx<'_>) -> Result<bool> {
+    let mut mode = tx.prepare("pragma journal_mode;")?;
+    Ok(mode.next().into_diagnostic()? != State::Row
+        || mode.read::<String, _>(0).into_diagnostic()? == "wal")
+}
+
+/// Runs `read` with a connection that holds the shared lock on the file, if it can get one at
+/// once.
+///
+/// `locking` is held while taking the lock. On Windows, Sqlite takes an exclusive lock for a
+/// moment to get there, and sleeps if somebody else has it.
+pub(super) fn with_helper_connection(
+    storage: &SqliteStorage,
+    locking: &Mutex<()>,
+    read: impl FnOnce(&ConnectionThreadSafe) -> sqlite::Result<()>,
+) {
+    let Ok(mut conn) = storage.take_connection() else {
+        return;
+    };
+    if conn.set_busy_timeout(0).is_err() {
+        return;
+    }
+    {
+        let _one_at_a_time = locking.lock().unwrap_or_else(PoisonError::into_inner);
+        if conn.execute("begin; select 1 from cozo limit 1;").is_err() {
+            return;
+        }
+    }
+    // An error has gone to the one who gets the rows, or nobody wants them any more.
+    let _ = read(&conn);
+    // A connection that is not as it was gets closed instead.
+    if conn.execute("rollback;").is_ok() && conn.set_busy_timeout(BUSY_TIMEOUT_MS).is_ok() {
+        storage.return_connection(conn);
+    }
+}
+
 /// `None` if one connection should go on alone.
 fn get_help(
     tx: &SqliteTx<'_>,
@@ -201,9 +244,7 @@ fn get_help(
     query: usize,
     mappers: RowMapperFactory,
 ) -> Option<HelpedScan> {
-    let helpers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_HELPERS);
+    let helpers = helper_count();
     if helpers < 2 {
         return None;
     }
@@ -219,10 +260,7 @@ type Part = (Vec<u8>, Vec<u8>);
 
 /// Cut the range into parts of roughly the same number of rows.
 fn split(tx: &SqliteTx<'_>, lower: Vec<u8>, upper: &[u8]) -> Result<Vec<Part>> {
-    let mut mode = tx.prepare("pragma journal_mode;")?;
-    if mode.next().into_diagnostic()? != State::Row
-        || mode.read::<String, _>(0).into_diagnostic()? == "wal"
-    {
+    if is_wal(tx)? {
         return Ok(vec![]);
     }
     let mut keys = sample_keys(tx, &lower, upper)?;
@@ -303,7 +341,7 @@ fn step_through_keys(tx: &SqliteTx<'_>, lower: &[u8], upper: &[u8]) -> Result<Ve
     }
 }
 
-enum Message {
+pub(super) enum Message {
     Tuples(Vec<Tuple>),
     Failed(Report),
     Done,
@@ -320,8 +358,7 @@ struct Shared {
     query: usize,
     mappers: RowMapperFactory,
     stop: AtomicBool,
-    /// Held while taking the shared lock on the file. On Windows, Sqlite takes an exclusive lock
-    /// for a moment to get there, and sleeps if somebody else has it.
+    /// See [`with_helper_connection`].
     locking: Mutex<()>,
     queue: Mutex<Queue>,
     moved: Condvar,
@@ -484,31 +521,7 @@ impl Drop for Helper {
 
 impl Helper {
     fn run(self, storage: &SqliteStorage) {
-        let Ok(mut conn) = storage.take_connection() else {
-            return;
-        };
-        if conn.set_busy_timeout(0).is_err() {
-            return;
-        }
-        if self.lock(&conn).is_err() {
-            return;
-        }
-        // An error has gone to the scan, or the scan has ended.
-        let _ = self.read_parts(&conn);
-        // A connection that is not as it was gets closed instead.
-        if conn.execute("rollback;").is_ok() && conn.set_busy_timeout(BUSY_TIMEOUT_MS).is_ok() {
-            storage.return_connection(conn);
-        }
-    }
-
-    /// Take the shared lock on the file, and keep it until the end of the transaction.
-    fn lock(&self, conn: &ConnectionThreadSafe) -> sqlite::Result<()> {
-        let _one_at_a_time = self
-            .0
-            .locking
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        conn.execute("begin; select 1 from cozo limit 1;")
+        with_helper_connection(storage, &self.0.locking, |conn| self.read_parts(conn));
     }
 
     fn read_parts(&self, conn: &ConnectionThreadSafe) -> sqlite::Result<()> {

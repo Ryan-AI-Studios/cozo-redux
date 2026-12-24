@@ -1,6 +1,6 @@
 [package]
 name = "cozo_c"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 license = "MPL-2.0"
 homepage = "https://www.cozodb.org"
@@ -38,7 +38,7 @@ io-uring = ["cozo/io-uring"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-cozo = { version = "0.9.1", path = "../cozo-core", default-features = false, features = ["timezone"] }
+cozo = { version = "0.9.2", path = "../cozo-core", default-features = false, features = ["timezone"] }
 
 [build-dependencies]
 cbindgen = "0.27"
