@@ -897,6 +897,7 @@ impl<'s, S: Storage<'s>> Db<S> {
             relation_store_id: self.relation_store_id.clone(),
             temp_store_id: Default::default(),
             tokenizers: self.tokenizers.clone(),
+            is_single_read: false,
         };
         Ok(ret)
     }
@@ -907,6 +908,7 @@ impl<'s, S: Storage<'s>> Db<S> {
             relation_store_id: self.relation_store_id.clone(),
             temp_store_id: Default::default(),
             tokenizers: self.tokenizers.clone(),
+            is_single_read: false,
         };
         Ok(ret)
     }
@@ -963,6 +965,7 @@ impl<'s, S: Storage<'s>> Db<S> {
             } else {
                 self.transact()?
             };
+            tx.is_single_read = !is_write;
 
             res = self.execute_single_program(
                 p,
@@ -1559,7 +1562,10 @@ impl<'s, S: Storage<'s>> Db<S> {
         let (normalized_program, out_opts) = input_program.into_normalized_program(tx)?;
         let (stratified_program, store_lifetimes) = normalized_program.into_stratified_program()?;
         let program = stratified_program.magic_sets_rewrite(tx)?;
-        let compiled = tx.stratified_magic_compile(program)?;
+        let mut compiled = tx.stratified_magic_compile(program)?;
+        if tx.is_single_read {
+            note_last_read(&mut compiled);
+        }
 
         // poison is used to terminate queries early
         let poison = Poison::default();
@@ -2019,6 +2025,23 @@ impl Poison {
             })
             .into_diagnostic()?;
         Ok(QueryTimeout { _cancel: cancel })
+    }
+}
+
+/// If the result comes from one rule that depends on no other, then the end of its outermost join
+/// is also the end of all reading.
+fn note_last_read(strata: &mut [CompiledProgram]) {
+    let Some(last) = strata.last_mut().filter(|last| last.len() == 1) else {
+        return;
+    };
+    for rules in last.values_mut() {
+        if let CompiledRuleSet::Rules(rules) = rules {
+            if let [rule] = rules.as_mut_slice() {
+                if rule.contained_rules.is_empty() {
+                    rule.relation.note_last_read();
+                }
+            }
+        }
     }
 }
 

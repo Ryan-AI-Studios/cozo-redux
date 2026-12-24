@@ -1,5 +1,14 @@
 # CozoDB-redux Release Notes
 
+## v0.9.2-redux
+
+Track **032**. No on-disk format change, no CozoScript change, same results.
+
+### Performance
+
+* **Joins that look up rows one by one are read by up to eight connections on SQLite**, once they turn out to be long. On the store described under 0.9.0, `?[id, s] := *node{id: src, risk_score: r}, *edge{source: src, target: id}, s = r * 0.5` takes 387 ms instead of 862 ms, and the join itself 82 ms instead of 496 ms. Write transactions, files in WAL mode and builds without the `rayon` feature use one connection as before.
+* **A single read-only query gives up SQLite's shared lock after its last read** if its result comes from one rule that uses no other rule. Until now it kept the lock until the end of its transaction. For the query above, others can commit after 0.12 s instead of 1.08 s. A commit that arrives in the first 20 to 40 ms can still wait as long as before, because SQLite then keeps the additional connections out.
+
 ## v0.9.1-redux
 
 No on-disk format change, no CozoScript change.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use miette::Result;
 
 use crate::data::tuple::Tuple;
-use crate::data::value::ValidityTs;
+use crate::data::value::{DataValue, ValidityTs};
 use crate::decode_tuple_from_kv;
 
 #[cfg(feature = "storage-fjall")]
@@ -24,6 +24,8 @@ pub(crate) mod rocks;
 #[cfg(feature = "storage-sqlite")]
 pub(crate) mod sqlite;
 #[cfg(feature = "storage-sqlite")]
+mod sqlite_join;
+#[cfg(feature = "storage-sqlite")]
 mod sqlite_scan;
 pub(crate) mod temp;
 #[cfg(feature = "storage-tikv")]
@@ -35,6 +37,19 @@ pub type RowMapper = Box<dyn FnMut(&[u8], &[u8]) -> Result<Option<Tuple>> + Send
 
 /// Makes the [`RowMapper`]s for a scan. Each one gets the rows of one part of the range, in order.
 pub type RowMapperFactory = Arc<dyn Fn() -> RowMapper + Send + Sync>;
+
+/// Finds the rows of a relation that belong to a row on the left side of a join.
+pub trait RowLookup: Send {
+    /// The first key of the range that contains them, and the key after its end.
+    fn range(&mut self, left: &[DataValue]) -> (Vec<u8>, Vec<u8>);
+
+    /// Turns `left` and a stored row from its range into a row of the join, or into `None` to
+    /// leave it out.
+    fn join(&mut self, left: &[DataValue], key: &[u8], val: &[u8]) -> Result<Option<Tuple>>;
+}
+
+/// Makes a [`RowLookup`] for each thread of a join.
+pub type RowLookupFactory = Arc<dyn Fn() -> Box<dyn RowLookup> + Send + Sync>;
 
 /// See [`StoreTx::read_lock`].
 pub trait ReadLock {}
@@ -192,6 +207,28 @@ pub trait StoreTx<'s>: Sync {
         None
     }
 
+    /// Look up the rows for each row of `left`, possibly on several threads. The results come in
+    /// the order of `left`, and then in the order of the keys. `left` may be read ahead of them.
+    ///
+    /// If `needs_values` is `false`, then the lookups may get an empty slice for each value.
+    ///
+    /// Gives `left` back if the engine has no faster way than one read after another.
+    #[allow(clippy::type_complexity)]
+    fn lookup_join<'a>(
+        &'a self,
+        left: Box<dyn Iterator<Item = Result<Tuple>> + 'a>,
+        _needs_values: bool,
+        _lookups: RowLookupFactory,
+    ) -> std::result::Result<
+        Box<dyn Iterator<Item = Result<Tuple>> + 'a>,
+        Box<dyn Iterator<Item = Result<Tuple>> + 'a>,
+    >
+    where
+        's: 'a,
+    {
+        Err(left)
+    }
+
     /// Hold the lock that a read needs until the returned value is dropped.
     ///
     /// `None` if the engine has no such lock. For those that take one for each read, this makes
@@ -202,6 +239,10 @@ pub trait StoreTx<'s>: Sync {
     {
         None
     }
+
+    /// The transaction will most likely read nothing more, so locks that it holds in order to
+    /// read can be given up. Reads still work, but may see changes that were made since.
+    fn end_reads(&self) {}
 
     /// Return the number of rows in the range.
     fn range_count<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<usize>

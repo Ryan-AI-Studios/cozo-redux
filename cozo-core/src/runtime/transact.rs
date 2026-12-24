@@ -27,6 +27,8 @@ pub struct SessionTx<'a> {
     pub(crate) relation_store_id: Arc<AtomicU64>,
     pub(crate) temp_store_id: AtomicU32,
     pub(crate) tokenizers: Arc<TokenizerCache>,
+    /// It ends after one query, which only reads.
+    pub(crate) is_single_read: bool,
 }
 
 pub const CURRENT_STORAGE_VERSION: [u8; 1] = [0x00];

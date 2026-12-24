@@ -2,6 +2,11 @@
 
 This document tracks breaking changes and migration requirements for users of the CozoDB-redux fork.
 
+## v0.9.2-redux — no storage break
+
+* **A query can open up to eight more connections to a SQLite file for a long join**, and as many threads, next to the eight that a long scan already could. They follow the same rules: they only read, never wait for a lock, and stay open for the next query.
+* **`StoreTx` has two new methods**, `lookup_join` and `end_reads`. Both have defaults, so other implementations compile unchanged.
+
 ## v0.9.0-redux — no storage break
 
 * **`default-features = false` drops named timezones.** `format_timestamp(ts, 'Asia/Tokyo')` returns an error unless the new `timezone` feature is enabled. It is on by default, and in `cozo-bin` and all language bindings. `format_timestamp(ts)` is unaffected.
