@@ -191,6 +191,18 @@ pub fn decode_bytes(data: &[u8]) -> (Vec<u8>, &[u8]) {
     }
 }
 
+/// The rest of `data` after the bytes that [`decode_bytes`] would decode.
+fn skip_bytes(data: &[u8]) -> &[u8] {
+    let mut rest = data;
+    loop {
+        let (group, next) = rest.split_at(ENC_GROUP_SIZE + 1);
+        rest = next;
+        if group[ENC_GROUP_SIZE] != ENC_MARKER {
+            return rest;
+        }
+    }
+}
+
 const SIGN_MARK: u64 = 0x8000000000000000;
 
 fn order_encode_i64(v: i64) -> u64 {
@@ -255,6 +267,14 @@ impl Num {
 }
 
 impl DataValue {
+    /// The rest of the key after its first value.
+    pub(crate) fn skip_in_key(bs: &[u8]) -> &[u8] {
+        match bs[0] {
+            STR_TAG | JSON_TAG | BYTES_TAG | REGEX_TAG => skip_bytes(&bs[1..]),
+            _ => Self::decode_from_key(bs).1,
+        }
+    }
+
     pub(crate) fn decode_from_key(bs: &[u8]) -> (Self, &[u8]) {
         let (tag, remaining) = bs.split_first().unwrap();
         match *tag {

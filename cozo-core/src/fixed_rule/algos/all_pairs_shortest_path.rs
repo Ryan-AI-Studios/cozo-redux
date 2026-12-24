@@ -39,7 +39,7 @@ impl FixedRule for BetweennessCentrality {
         let edges = payload.get_input(0)?;
         let undirected = payload.bool_option("undirected", Some(false))?;
 
-        let (graph, indices, _inv_indices) = edges.as_directed_weighted_graph(undirected, false)?;
+        let (graph, indices) = edges.directed_weighted_graph(undirected, false)?;
 
         let n = graph.node_count();
         if n == 0 {
@@ -49,7 +49,7 @@ impl FixedRule for BetweennessCentrality {
         #[cfg(feature = "rayon")]
         let it = (0..n).into_par_iter();
         #[cfg(not(feature = "rayon"))]
-        let it = (0..n);
+        let it = 0..n;
 
         let centrality_segs: Vec<_> = it
             .map(|start| -> Result<BTreeMap<u32, f32>> {
@@ -110,7 +110,7 @@ impl FixedRule for ClosenessCentrality {
         let edges = payload.get_input(0)?;
         let undirected = payload.bool_option("undirected", Some(false))?;
 
-        let (graph, indices, _inv_indices) = edges.as_directed_weighted_graph(undirected, false)?;
+        let (graph, indices) = edges.directed_weighted_graph(undirected, false)?;
 
         let n = graph.node_count();
         if n == 0 {
@@ -119,7 +119,7 @@ impl FixedRule for ClosenessCentrality {
         #[cfg(feature = "rayon")]
         let it = (0..n).into_par_iter();
         #[cfg(not(feature = "rayon"))]
-        let it = (0..n);
+        let it = 0..n;
 
         let res: Vec<_> = it
             .map(|start| -> Result<f32> {

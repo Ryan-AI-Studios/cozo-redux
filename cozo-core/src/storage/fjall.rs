@@ -205,13 +205,13 @@ impl<'s> StoreTx<'s> for FjallTx {
     {
         let changes_iter = self.changes.range(lower.to_vec()..upper.to_vec());
         let db_iter = self.partition.range(lower.to_vec()..upper.to_vec());
-        Ok(FjallIterRaw {
+        let mut rows = FjallIterRaw {
             changes_iter,
             db_iter,
             change_cache: None,
             db_cache: None,
-        }
-        .count())
+        };
+        rows.try_fold(0, |count, row| row.map(|_| count + 1))
     }
 
     fn total_scan<'a>(&'a self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>

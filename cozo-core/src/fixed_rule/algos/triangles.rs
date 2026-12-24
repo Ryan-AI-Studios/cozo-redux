@@ -33,7 +33,7 @@ impl FixedRule for ClusteringCoefficients {
         poison: Poison,
     ) -> Result<()> {
         let edges = payload.get_input(0)?;
-        let (graph, indices, _) = edges.as_directed_graph(true)?;
+        let (graph, indices) = edges.directed_graph(true)?;
         let coefficients = clustering_coefficients(&graph, poison)?;
         for (idx, (cc, n_triangles, degree)) in coefficients.into_iter().enumerate() {
             out.put(vec![
@@ -66,7 +66,7 @@ fn clustering_coefficients(
     #[cfg(feature = "rayon")]
     let it = (0..node_size).into_par_iter();
     #[cfg(not(feature = "rayon"))]
-    let it = (0..node_size);
+    let it = 0..node_size;
 
     it.map(|node_idx| -> Result<(f64, usize, usize)> {
         let edges = graph.out_neighbors(node_idx).collect_vec();

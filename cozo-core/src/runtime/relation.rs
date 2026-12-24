@@ -22,7 +22,7 @@ use thiserror::Error;
 use crate::data::memcmp::MemCmpEncoder;
 use crate::data::relation::{ColType, ColumnDef, NullableColType, StoredRelationMetadata};
 use crate::data::symb::Symbol;
-use crate::data::tuple::{decode_tuple_from_key, Tuple, TupleT, ENCODED_KEY_MIN_LEN};
+use crate::data::tuple::{decode_tuple_from_key, Tuple, TupleIter, TupleT, ENCODED_KEY_MIN_LEN};
 use crate::data::value::{DataValue, ValidityTs};
 use crate::fts::FtsIndexManifest;
 use crate::parse::expr::build_expr;
@@ -33,7 +33,7 @@ use crate::runtime::hnsw::{HnswIndexManifest, VectorCache};
 use crate::runtime::minhash_lsh::{HashPermutations, LshParams, MinHashLshIndexManifest, Weights};
 use crate::runtime::transact::SessionTx;
 use crate::utils::TempCollector;
-use crate::{NamedRows, StoreTx};
+use crate::{NamedRows, RowMapperFactory, StoreTx};
 
 #[derive(
     Copy,
@@ -369,6 +369,55 @@ impl RelationHandle {
         }
     }
 
+    /// The keys between which all rows are.
+    pub(crate) fn key_range(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            Tuple::default().encode_as_key(self.id),
+            Tuple::default().encode_as_key(self.id.next()),
+        )
+    }
+
+    /// The keys between which the rows are that begin with `prefix`, followed by values from
+    /// `lower` to `upper`.
+    pub(crate) fn prefix_key_range(
+        &self,
+        prefix: &[DataValue],
+        lower: &[DataValue],
+        upper: &[DataValue],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let end = [DataValue::Bot];
+        let encode = |parts: [&[DataValue]; 3]| {
+            let values: Tuple = parts.into_iter().flatten().cloned().collect();
+            values.encode_as_key(self.id)
+        };
+        (encode([prefix, lower, &[]]), encode([prefix, upper, &end]))
+    }
+
+    /// The number of rows.
+    pub(crate) fn count_all(&self, tx: &SessionTx<'_>) -> Result<usize> {
+        let (lower, upper) = self.key_range();
+        if self.is_temp {
+            tx.temp_store_tx.range_count(&lower, &upper)
+        } else {
+            tx.store_tx.range_count(&lower, &upper)
+        }
+    }
+
+    /// See [`StoreTx::range_scan_map`].
+    pub(crate) fn scan_map<'a>(
+        &self,
+        tx: &'a SessionTx<'_>,
+        (lower, upper): (&[u8], &[u8]),
+        needs_values: bool,
+        mappers: RowMapperFactory,
+    ) -> Option<TupleIter<'a>> {
+        if self.is_temp {
+            return None;
+        }
+        tx.store_tx
+            .range_scan_map(lower, upper, needs_values, mappers)
+    }
+
     /// Like [`Self::scan_all`], but the rows are for [`decode_tuple_from_kv`].
     pub(crate) fn scan_all_raw<'a>(
         &self,
@@ -543,6 +592,28 @@ pub fn decode_tuple_from_kv(key: &[u8], val: &[u8], size_hint: Option<usize>) ->
     let mut tup = decode_tuple_from_key(key, size_hint.unwrap_or(DEFAULT_SIZE_HINT));
     extend_tuple_from_v(&mut tup, val)?;
     Ok(tup)
+}
+
+/// Decode the columns of a row that are `needed`, one flag per column. The others may be null.
+pub(crate) fn decode_needed_columns(key: &[u8], val: &[u8], needed: &[bool]) -> Result<Tuple> {
+    let mut remaining = &key[ENCODED_KEY_MIN_LEN..];
+    let mut ret = Tuple::with_capacity(needed.len());
+    while !remaining.is_empty() {
+        if needed.get(ret.len()) == Some(&false) {
+            remaining = DataValue::skip_in_key(remaining);
+            ret.push(DataValue::Null);
+        } else {
+            let (value, next) = DataValue::decode_from_key(remaining);
+            remaining = next;
+            ret.push(value);
+        }
+    }
+    if needed.iter().skip(ret.len()).any(|is_needed| *is_needed) {
+        extend_tuple_from_v(&mut ret, val)?;
+    } else {
+        ret.resize(needed.len().max(ret.len()), DataValue::Null);
+    }
+    Ok(ret)
 }
 
 pub fn extend_tuple_from_v(key: &mut Tuple, val: &[u8]) -> Result<()> {

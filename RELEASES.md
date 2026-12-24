@@ -1,6 +1,8 @@
 # CozoDB-redux Release Notes
 
-## Unreleased
+## v0.9.0-redux
+
+Tracks **030** and **031**, dependency and SQLite fixes. The middle number goes up because of the changes listed in [BREAKING.md](BREAKING.md).
 
 No on-disk format change, no CozoScript change.
 
@@ -11,17 +13,24 @@ Measured on a copy of a real Ledgerful store on Windows: SQLite, 12,548 vectors 
 | Statement | Before | After |
 | :--- | ---: | ---: |
 | `::hnsw create` (`m: 16`, `ef_construction: 100`) | 346.8 s | 2.8 s |
-| Vector search, `k: 100, ef: 100`, database kept open | 227 ms | 25 ms |
-| Vector search, database opened for each query | 214 ms | 46 ms |
+| Vector search, `k: 100, ef: 100`, database kept open | 227 ms | 10 ms |
+| Vector search, database opened for each query | 214 ms | 22 ms |
 | Replacing a row that has an indexed vector | 133 ms | 36–41 ms |
 | `*edge{source, target}, source = 'x'` | 689 ms | 0.4 ms |
-| `CommunityDetectionLouvain` | 63.6 s | 1.6 s |
-| Reading a whole relation (`count`) | 716 ms | 492 ms |
+| `CommunityDetectionLouvain` | 63.6 s | 0.4 s |
+| `PageRank` | 2,100 ms | 140 ms |
+| Counting all rows of a relation | 716 ms | 10 ms |
 
 * **`::hnsw create` builds the index in memory** and then writes the same rows as before in key order, in the same transaction. The same vectors now always give the same index. Vectors that a search could not reach (10 of 12,548 in that store) are linked in. Indexes on several fields, on lists of vectors or on F64 vectors, and those with `extend_candidates`, are still built row by row.
 * **Vector search compares the query with every row when that is cheaper** than following the links of the index, which is up to about `500 * ef` rows. The result is then exact. In 100 queries for the nearest 100, the index missed 416 of 10,000 rows, and now none. Indexes with a `filter` or product quantization, and larger ones, are searched through their links as before.
 * **`x = 'text'` after a relation whose first column is `x`** reads only the matching rows, as `*rel{x: 'text'}` always did.
 * `CommunityDetectionLouvain` keeps the totals of each community instead of adding them up again for each node. Same communities on the store above.
+* **Long SQLite scans are read by up to eight connections at once**, after the first megabyte. Rows still come in key order and from one state of the database. Write transactions, files in WAL mode and builds without the `rayon` feature use one connection as before. See [BREAKING.md](BREAKING.md).
+* **`?[count(x)] := *rel{x}` counts without reading the rows**, on every storage engine.
+* **Columns that a query does not use are not decoded**, and if it uses only key columns, SQLite reads just its index.
+* `*rel{col: 'text'}` on a column that is not the first no longer copies the whole relation into memory first.
+* Joins that look up one row at a time keep SQLite's file lock instead of taking it for each row, which costs about 75 µs on Windows.
+* Graph algorithms number their vertices through a hash map, and intermediate results are kept in a sorted list instead of a tree.
 * SQLite reuses its range statements and reads through a memory map (up to SQLite's limit of 2 GB; the rest of a larger file is read as before). Writes, locks and the journal are unchanged. See [BREAKING.md](BREAKING.md).
 
 ### Dependencies

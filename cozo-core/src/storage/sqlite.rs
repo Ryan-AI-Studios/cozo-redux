@@ -19,12 +19,13 @@ use sqlite::{ConnectionThreadSafe, State, Statement};
 use crate::data::tuple::{check_key_for_validity, Tuple};
 use crate::data::value::ValidityTs;
 use crate::runtime::relation::{decode_tuple_from_kv, extend_tuple_from_v};
-use crate::storage::{Storage, StoreTx};
+use crate::storage::sqlite_scan::{self, MappedScan};
+use crate::storage::{ReadLock, RowMapperFactory, Storage, StoreTx};
 use crate::utils::swap_option_result;
 
 /// How long a connection waits for a lock held by another process (or by another `Db` on the
 /// same file) before the operation fails with "database is locked".
-const BUSY_TIMEOUT_MS: usize = 5_000;
+pub(super) const BUSY_TIMEOUT_MS: usize = 5_000;
 
 /// How much of the file is read through a memory map instead of one system call per page. SQLite
 /// lowers this to its own limit, and reads anything beyond as usual. Writes, locks and the
@@ -48,6 +49,20 @@ pub struct SqliteStorage {
     lock: Arc<ShardedLock<()>>,
     name: PathBuf,
     pool: Arc<Mutex<Vec<ConnectionThreadSafe>>>,
+}
+
+impl SqliteStorage {
+    pub(super) fn take_connection(&self) -> Result<ConnectionThreadSafe> {
+        let idle = self.pool.lock().unwrap().pop();
+        match idle {
+            None => open_connection(&self.name),
+            Some(conn) => Ok(conn),
+        }
+    }
+
+    pub(super) fn return_connection(&self, conn: ConnectionThreadSafe) {
+        self.pool.lock().unwrap().push(conn);
+    }
 }
 
 /// Create a sqlite backed database.
@@ -87,12 +102,7 @@ impl<'s> Storage<'s> for SqliteStorage {
     type Tx = SqliteTx<'s>;
 
     fn transact(&'s self, write: bool) -> Result<Self::Tx> {
-        let conn = {
-            match self.pool.lock().unwrap().pop() {
-                None => open_connection(&self.name)?,
-                Some(conn) => conn,
-            }
-        };
+        let conn = self.take_connection()?;
         let lock = if write {
             Right(self.lock.write().unwrap())
         } else {
@@ -149,16 +159,17 @@ pub struct SqliteTx<'a> {
     storage: &'a SqliteStorage,
     conn: Option<ConnectionThreadSafe>,
     stmts: [Mutex<Option<Statement<'a>>>; N_CACHED_QUERIES],
-    /// Prepared `RANGE_QUERY` statements that no scan is using at the moment.
-    range_stmts: Mutex<Vec<Statement<'a>>>,
+    /// Prepared `RANGE_QUERY` and `KEY_RANGE_QUERY` statements that no scan is using at the
+    /// moment.
+    range_stmts: [Mutex<Vec<Statement<'a>>>; 2],
     committed: bool,
 }
 
 unsafe impl Sync for SqliteTx<'_> {}
 
-const N_QUERIES: usize = 7;
+const N_QUERIES: usize = 8;
 const N_CACHED_QUERIES: usize = 4;
-const QUERIES: [&str; N_QUERIES] = [
+pub(super) const QUERIES: [&str; N_QUERIES] = [
     "select v from cozo where k = ?;",
     "insert into cozo(k, v) values (?, ?) on conflict(k) do update set v=excluded.v;",
     "delete from cozo where k = ?;",
@@ -166,6 +177,8 @@ const QUERIES: [&str; N_QUERIES] = [
     "select k, v from cozo where k >= ? and k < ? order by k;",
     "select k, v from cozo where k >= ? and k < ? order by k limit 1;",
     "select count(*) from cozo where k >= ? and k < ?;",
+    // The index on `k` alone answers this, so it does not touch the rows.
+    "select k from cozo where k >= ? and k < ? order by k;",
 ];
 
 const GET_QUERY: usize = 0;
@@ -174,7 +187,8 @@ const DEL_QUERY: usize = 2;
 const EXISTS_QUERY: usize = 3;
 const RANGE_QUERY: usize = 4;
 const SKIP_RANGE_QUERY: usize = 5;
-const COUNT_RANGE_QUERY: usize = 6;
+pub(super) const COUNT_RANGE_QUERY: usize = 6;
+pub(super) const KEY_RANGE_QUERY: usize = 7;
 
 impl Drop for SqliteTx<'_> {
     fn drop(&mut self) {
@@ -184,14 +198,21 @@ impl Drop for SqliteTx<'_> {
                 let _ = self.conn.as_ref().unwrap().execute(query);
             }
         }
-        let mut pool = self.storage.pool.lock().unwrap();
         let conn = self.conn.take().unwrap();
-        pool.push(conn)
+        self.storage.return_connection(conn);
     }
 }
 
 impl<'s> SqliteTx<'s> {
-    fn prepare(&self, query: &str) -> Result<Statement<'_>> {
+    pub(super) fn storage(&self) -> &SqliteStorage {
+        self.storage
+    }
+
+    pub(super) fn is_write(&self) -> bool {
+        self.lock.is_right()
+    }
+
+    pub(super) fn prepare(&self, query: &str) -> Result<Statement<'_>> {
         self.conn.as_ref().unwrap().prepare(query).into_diagnostic()
     }
 
@@ -206,19 +227,34 @@ impl<'s> SqliteTx<'s> {
     where
         's: 'a,
     {
+        self.range_stmt(RANGE_QUERY, lower, upper)
+    }
+
+    /// `query` is `RANGE_QUERY` or `KEY_RANGE_QUERY`.
+    pub(super) fn range_stmt<'a>(
+        &'a self,
+        query: usize,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<RangeStmt<'a, 's>>
+    where
+        's: 'a,
+    {
         // Several scans can be open at the same time, so each one takes a statement for itself.
-        let idle = self.range_stmts.lock().unwrap().pop();
+        let pool = &self.range_stmts[(query == KEY_RANGE_QUERY) as usize];
+        let idle = pool.lock().unwrap().pop();
         let stmt = match idle {
             Some(stmt) => stmt,
             None => {
-                let stmt = self.prepare(QUERIES[RANGE_QUERY])?;
+                let stmt = self.prepare(QUERIES[query])?;
                 // SAFETY: as in `ensure_stmt`.
                 unsafe { std::mem::transmute::<Statement<'_>, Statement<'_>>(stmt) }
             }
         };
         let mut ret = RangeStmt {
             stmt: Some(stmt),
-            idle: &self.range_stmts,
+            query,
+            idle: pool,
         };
         let stmt = ret.stmt()?;
         stmt.bind((1, lower)).into_diagnostic()?;
@@ -352,6 +388,38 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
         }
     }
 
+    fn range_scan_map<'a>(
+        &'a self,
+        lower: &[u8],
+        upper: &[u8],
+        needs_values: bool,
+        mappers: RowMapperFactory,
+    ) -> Option<Box<dyn Iterator<Item = Result<Tuple>> + 'a>>
+    where
+        's: 'a,
+    {
+        let query = if needs_values {
+            RANGE_QUERY
+        } else {
+            KEY_RANGE_QUERY
+        };
+        Some(match MappedScan::new(self, lower, upper, query, mappers) {
+            Ok(scan) => Box::new(scan),
+            Err(err) => Box::new(iter::once(Err(err))),
+        })
+    }
+
+    fn read_lock<'a>(&'a self) -> Option<Box<dyn ReadLock + 'a>>
+    where
+        's: 'a,
+    {
+        // Without it, Sqlite locks the file and looks for a journal at each read, which takes far
+        // longer than finding a row. An open statement holds the lock, whatever it reads.
+        let mut stmt = self.range_stmt(KEY_RANGE_QUERY, &[], &[u8::MAX]).ok()?;
+        stmt.next_row(|_, _| Ok(())).ok()??;
+        Some(Box::new(stmt))
+    }
+
     fn range_skip_scan_tuple<'a>(
         &'a self,
         lower: &[u8],
@@ -387,15 +455,7 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     where
         's: 'a,
     {
-        let mut statement = self.prepare_range(QUERIES[COUNT_RANGE_QUERY], lower, upper)?;
-        match statement.next() {
-            Ok(State::Done) => bail!("range count query returned no rows"),
-            Ok(State::Row) => {
-                let k = statement.read::<i64, _>(0).into_diagnostic()?;
-                Ok(k as usize)
-            }
-            Err(err) => bail!(err),
-        }
+        sqlite_scan::count(self, lower, upper)
     }
 
     fn total_scan<'a>(&'a self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>
@@ -409,9 +469,12 @@ impl<'s> StoreTx<'s> for SqliteTx<'s> {
     }
 }
 
+impl ReadLock for RangeStmt<'_, '_> {}
+
 /// A range statement on loan from [`SqliteTx::range_stmts`].
-struct RangeStmt<'l, 's> {
+pub(super) struct RangeStmt<'l, 's> {
     stmt: Option<Statement<'s>>,
+    query: usize,
     idle: &'l Mutex<Vec<Statement<'s>>>,
 }
 
@@ -422,17 +485,32 @@ impl<'s> RangeStmt<'_, 's> {
             .ok_or_else(|| miette!("range statement was already returned"))
     }
 
-    /// Calls `f` with the key and the value of the next row.
-    fn next_row<T>(&mut self, f: impl FnOnce(Vec<u8>, Vec<u8>) -> Result<T>) -> Result<Option<T>> {
+    /// The key and the value of the current row. The value is empty if `query` does not read it.
+    pub(super) fn read_row(stmt: &Statement<'_>, query: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        let k = stmt.read::<Vec<u8>, _>(0).into_diagnostic()?;
+        let v = if query == KEY_RANGE_QUERY {
+            vec![]
+        } else {
+            stmt.read::<Vec<u8>, _>(1).into_diagnostic()?
+        };
+        Ok((k, v))
+    }
+
+    fn next_raw(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let query = self.query;
         let stmt = self.stmt()?;
         match stmt.next().into_diagnostic()? {
             State::Done => Ok(None),
-            State::Row => {
-                let k = stmt.read::<Vec<u8>, _>(0).into_diagnostic()?;
-                let v = stmt.read::<Vec<u8>, _>(1).into_diagnostic()?;
-                f(k, v).map(Some)
-            }
+            State::Row => Self::read_row(stmt, query).map(Some),
         }
+    }
+
+    /// Calls `f` with the key and the value of the next row.
+    pub(super) fn next_row<T>(
+        &mut self,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.next_raw()?.map(|(k, v)| f(&k, &v)).transpose()
     }
 }
 
@@ -455,7 +533,7 @@ impl Iterator for TupleIter<'_, '_> {
     type Item = Result<Tuple>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        swap_option_result(self.0.next_row(|k, v| decode_tuple_from_kv(&k, &v, None)))
+        swap_option_result(self.0.next_row(|k, v| decode_tuple_from_kv(k, v, None)))
     }
 }
 
@@ -465,7 +543,7 @@ impl Iterator for RawRangeIter<'_, '_> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        swap_option_result(self.0.next_row(|k, v| Ok((k, v))))
+        swap_option_result(self.0.next_raw())
     }
 }
 

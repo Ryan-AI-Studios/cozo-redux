@@ -322,12 +322,14 @@ impl<'s> StoreTx<'s> for NewRocksDbTx<'s> {
             lower,
             rocksdb::Direction::Forward,
         ));
-        let count = iter
-            .take_while(|item| match item {
-                Ok((k, _)) => k.as_ref() < upper,
-                Err(_) => false,
-            })
-            .count();
+        let mut count = 0;
+        for item in iter {
+            let (k, _) = item.map_err(|e| miette!("failed to count rows: {e}"))?;
+            if k.as_ref() >= upper {
+                break;
+            }
+            count += 1;
+        }
         Ok(count)
     }
 

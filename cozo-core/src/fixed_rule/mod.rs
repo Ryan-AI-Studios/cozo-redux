@@ -18,6 +18,8 @@ use itertools::Itertools;
 use miette::IntoDiagnostic;
 #[allow(unused_imports)]
 use miette::{ensure, Diagnostic, Report, Result};
+#[cfg(feature = "graph-algo")]
+use rustc_hash::FxHashMap;
 use smartstring::{LazyCompact, SmartString};
 use thiserror::Error;
 
@@ -140,62 +142,29 @@ impl<'a, 'b> FixedRuleInputRelation<'a, 'b> {
         Vec<DataValue>,
         BTreeMap<DataValue, u32>,
     )> {
-        let mut indices: Vec<DataValue> = vec![];
-        let mut inv_indices: BTreeMap<DataValue, u32> = Default::default();
-        let mut error: Option<Report> = None;
-        let it = self.iter()?.filter_map(|r_tuple| match r_tuple {
-            Ok(tuple) => {
-                let mut tuple = tuple.into_iter();
-                let from = match tuple.next() {
-                    None => {
-                        error = Some(NotAnEdgeError(self.span()).into());
-                        return None;
-                    }
-                    Some(f) => f,
-                };
-                let to = match tuple.next() {
-                    None => {
-                        error = Some(NotAnEdgeError(self.span()).into());
-                        return None;
-                    }
-                    Some(f) => f,
-                };
-                let from_idx = if let Some(idx) = inv_indices.get(&from) {
-                    *idx
-                } else {
-                    let idx = indices.len() as u32;
-                    inv_indices.insert(from.clone(), idx);
-                    indices.push(from.clone());
-                    idx
-                };
-                let to_idx = if let Some(idx) = inv_indices.get(&to) {
-                    *idx
-                } else {
-                    let idx = indices.len() as u32;
-                    inv_indices.insert(to.clone(), idx);
-                    indices.push(to.clone());
-                    idx
-                };
-                Some((from_idx, to_idx))
-            }
-            Err(err) => {
-                error = Some(err);
-                None
-            }
-        });
-        let it = if undirected {
-            Right(it.flat_map(|(f, t)| [(f, t), (t, f)]))
-        } else {
-            Left(it)
-        };
-        let graph: DirectedCsrGraph<u32> = GraphBuilder::new()
-            .csr_layout(CsrLayout::Sorted)
-            .edges(it)
-            .build();
-        if let Some(err) = error {
-            bail!(err)
-        }
+        let (graph, indices) = self.directed_graph(undirected)?;
+        let inv_indices = invert_indices(&indices);
         Ok((graph, indices, inv_indices))
+    }
+    /// [`Self::as_directed_graph`] without the inverse vertex mapping.
+    #[cfg(feature = "graph-algo")]
+    pub(crate) fn directed_graph(
+        &self,
+        undirected: bool,
+    ) -> Result<(DirectedCsrGraph<u32>, Vec<DataValue>)> {
+        let mut edges = vec![];
+        let indices = self.number_vertices(|from, to, _| {
+            edges.push((from, to));
+            if undirected {
+                edges.push((to, from));
+            }
+            Ok(())
+        })?;
+        let graph = GraphBuilder::new()
+            .csr_layout(CsrLayout::Sorted)
+            .edges(edges)
+            .build();
+        Ok((graph, indices))
     }
     /// Convert the input relation into a directed weighted graph.
     /// If `undirected` is true, then each edge in the input relation is treated as a pair
@@ -213,117 +182,126 @@ impl<'a, 'b> FixedRuleInputRelation<'a, 'b> {
         Vec<DataValue>,
         BTreeMap<DataValue, u32>,
     )> {
-        let mut indices: Vec<DataValue> = vec![];
-        let mut inv_indices: BTreeMap<DataValue, u32> = Default::default();
-        let mut error: Option<Report> = None;
-        let it = self.iter()?.filter_map(|r_tuple| match r_tuple {
-            Ok(tuple) => {
-                let mut tuple = tuple.into_iter();
-                let from = match tuple.next() {
-                    None => {
-                        error = Some(NotAnEdgeError(self.span()).into());
-                        return None;
-                    }
-                    Some(f) => f,
-                };
-                let to = match tuple.next() {
-                    None => {
-                        error = Some(NotAnEdgeError(self.span()).into());
-                        return None;
-                    }
-                    Some(f) => f,
-                };
-                let from_idx = if let Some(idx) = inv_indices.get(&from) {
-                    *idx
-                } else {
-                    let idx = indices.len() as u32;
-                    inv_indices.insert(from.clone(), idx);
-                    indices.push(from.clone());
-                    idx
-                };
-                let to_idx = if let Some(idx) = inv_indices.get(&to) {
-                    *idx
-                } else {
-                    let idx = indices.len() as u32;
-                    inv_indices.insert(to.clone(), idx);
-                    indices.push(to.clone());
-                    idx
-                };
-
-                let weight = match tuple.next() {
-                    None => 1.0,
-                    Some(d) => match d.get_float() {
-                        Some(f) => {
-                            if !f.is_finite() {
-                                error = Some(
-                                    BadEdgeWeightError(
-                                        d,
-                                        self.arg_manifest
-                                            .bindings()
-                                            .get(2)
-                                            .map(|s| s.span)
-                                            .unwrap_or_else(|| self.span()),
-                                    )
-                                    .into(),
-                                );
-                                return None;
-                            };
-
-                            if f < 0. && !allow_negative_weights {
-                                error = Some(
-                                    BadEdgeWeightError(
-                                        d,
-                                        self.arg_manifest
-                                            .bindings()
-                                            .get(2)
-                                            .map(|s| s.span)
-                                            .unwrap_or_else(|| self.span()),
-                                    )
-                                    .into(),
-                                );
-                                return None;
-                            }
-                            f
-                        }
-                        None => {
-                            error = Some(
-                                BadEdgeWeightError(
-                                    d,
-                                    self.arg_manifest
-                                        .bindings()
-                                        .get(2)
-                                        .map(|s| s.span)
-                                        .unwrap_or_else(|| self.span()),
-                                )
-                                .into(),
-                            );
-                            return None;
-                        }
-                    },
-                };
-
-                Some((from_idx, to_idx, weight as f32))
-            }
-            Err(err) => {
-                error = Some(err);
-                None
-            }
-        });
-        let it = if undirected {
-            Right(it.flat_map(|(f, t, w)| [(f, t, w), (t, f, w)]))
-        } else {
-            Left(it)
-        };
-        let graph: DirectedCsrGraph<u32, (), f32> = GraphBuilder::new()
-            .csr_layout(CsrLayout::Sorted)
-            .edges_with_values(it)
-            .build();
-
-        if let Some(err) = error {
-            bail!(err)
-        }
-
+        let (graph, indices) = self.directed_weighted_graph(undirected, allow_negative_weights)?;
+        let inv_indices = invert_indices(&indices);
         Ok((graph, indices, inv_indices))
+    }
+    /// [`Self::as_directed_weighted_graph`] without the inverse vertex mapping.
+    #[cfg(feature = "graph-algo")]
+    pub(crate) fn directed_weighted_graph(
+        &self,
+        undirected: bool,
+        allow_negative_weights: bool,
+    ) -> Result<(DirectedCsrGraph<u32, (), f32>, Vec<DataValue>)> {
+        let mut edges = vec![];
+        let indices = self.number_vertices(|from, to, weight| {
+            let weight = match weight {
+                None => 1.0,
+                Some(d) => match d.get_float() {
+                    Some(f) if f.is_finite() && (f >= 0. || allow_negative_weights) => f,
+                    _ => {
+                        let span = self.arg_manifest.bindings().get(2).map(|s| s.span);
+                        bail!(BadEdgeWeightError(
+                            d.clone(),
+                            span.unwrap_or_else(|| self.span()),
+                        ))
+                    }
+                },
+            } as f32;
+            edges.push((from, to, weight));
+            if undirected {
+                edges.push((to, from, weight));
+            }
+            Ok(())
+        })?;
+        let graph = GraphBuilder::new()
+            .csr_layout(CsrLayout::Sorted)
+            .edges_with_values(edges)
+            .build();
+        Ok((graph, indices))
+    }
+    /// Give each vertex a number, in the order of first appearance, and pass on each edge with
+    /// the numbers of its ends and the value of the third column. Returns the vertices.
+    #[cfg(feature = "graph-algo")]
+    fn number_vertices(
+        &self,
+        mut on_edge: impl FnMut(u32, u32, Option<&DataValue>) -> Result<()>,
+    ) -> Result<Vec<DataValue>> {
+        let mut vertices = VertexNumbers::default();
+        let mut on_row = |row: &mut dyn Iterator<Item = &DataValue>| {
+            let (Some(from), Some(to)) = (row.next(), row.next()) else {
+                bail!(NotAnEdgeError(self.span()))
+            };
+            let from = vertices.number_from(from);
+            let to = vertices.number(to);
+            on_edge(from, to, row.next())
+        };
+        // Of several errors, the last one is reported.
+        let mut result = Ok(());
+        match &self.arg_manifest {
+            MagicFixedRuleRuleArg::InMem { name, .. } => {
+                let store = self.stores.get(name).ok_or_else(|| {
+                    RuleNotFoundError(name.symbol().to_string(), name.symbol().span)
+                })?;
+                for row in store.all_iter() {
+                    result = on_row(&mut row.into_iter()).and(result);
+                }
+            }
+            MagicFixedRuleRuleArg::Stored { .. } => {
+                for row in self.iter()? {
+                    result = row.and_then(|row| on_row(&mut row.iter())).and(result);
+                }
+            }
+        }
+        result.map(|_| vertices.vertices)
+    }
+}
+
+#[cfg(feature = "graph-algo")]
+fn invert_indices(indices: &[DataValue]) -> BTreeMap<DataValue, u32> {
+    let numbered = indices.iter().cloned().zip(0..);
+    numbered.collect()
+}
+
+#[cfg(feature = "graph-algo")]
+#[derive(Default)]
+struct VertexNumbers {
+    vertices: Vec<DataValue>,
+    /// Vertices are nearly always strings, which a hash map finds much faster.
+    strings: FxHashMap<String, u32>,
+    others: BTreeMap<DataValue, u32>,
+    last_from: Option<u32>,
+}
+
+#[cfg(feature = "graph-algo")]
+impl VertexNumbers {
+    fn number(&mut self, vertex: &DataValue) -> u32 {
+        let known = match vertex {
+            DataValue::Str(s) => self.strings.get(s.as_str()),
+            other => self.others.get(other),
+        };
+        if let Some(number) = known {
+            return *number;
+        }
+        let number = self.vertices.len() as u32;
+        self.vertices.push(vertex.clone());
+        match vertex {
+            DataValue::Str(s) => self.strings.insert(s.to_string(), number),
+            other => self.others.insert(other.clone(), number),
+        };
+        number
+    }
+
+    /// Edges are sorted, so the same start often comes several times in a row.
+    fn number_from(&mut self, vertex: &DataValue) -> u32 {
+        match self.last_from {
+            Some(last) if self.vertices[last as usize] == *vertex => last,
+            _ => {
+                let number = self.number(vertex);
+                self.last_from = Some(number);
+                number
+            }
+        }
     }
 }
 

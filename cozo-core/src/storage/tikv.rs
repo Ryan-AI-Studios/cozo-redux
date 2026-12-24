@@ -192,7 +192,8 @@ impl<'s> StoreTx<'s> for TiKvTx {
     where
         's: 'a,
     {
-        Ok(BatchScannerRaw::new(self.tx.clone(), lower, upper).count())
+        BatchScannerRaw::new(self.tx.clone(), lower, upper)
+            .try_fold(0, |count, row| row.map(|_| count + 1))
     }
 
     fn total_scan<'a>(&'a self) -> Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>

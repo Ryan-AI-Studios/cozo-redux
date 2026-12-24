@@ -76,10 +76,30 @@ pub fn eval_bytecode_pred(
     stack: &mut Vec<DataValue>,
     span: SourceSpan,
 ) -> Result<bool> {
+    if let Some(equal) = eval_equality(bytecodes, bindings.as_ref()) {
+        return Ok(equal);
+    }
     match eval_bytecode(bytecodes, bindings, stack)? {
         DataValue::Bool(b) => Ok(b),
         v => bail!(PredicateTypeError(span, v)),
     }
+}
+
+/// Compares a column with a constant or with another column, without copying either.
+/// `None` if the expression is something else, or cannot be evaluated.
+fn eval_equality(bytecodes: &[Bytecode], bindings: &[DataValue]) -> Option<bool> {
+    let [left, right, Bytecode::Apply { op, arity: 2, .. }] = bytecodes else {
+        return None;
+    };
+    if op.name != OP_EQ.name {
+        return None;
+    }
+    let operand = |code| match code {
+        &Bytecode::Binding { tuple_pos, .. } => bindings.get(tuple_pos?),
+        Bytecode::Const { val, .. } => Some(val),
+        _ => None,
+    };
+    Some(is_equal(operand(left)?, operand(right)?))
 }
 
 pub fn eval_bytecode(

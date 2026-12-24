@@ -31,7 +31,7 @@ impl FixedRule for TopSort {
     ) -> Result<()> {
         let edges = payload.get_input(0)?;
 
-        let (graph, indices, _) = edges.as_directed_graph(false)?;
+        let (graph, indices) = edges.directed_graph(false)?;
 
         let sorted = kahn_g(&graph, poison)?;
 

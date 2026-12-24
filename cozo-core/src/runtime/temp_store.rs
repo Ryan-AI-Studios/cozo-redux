@@ -16,6 +16,8 @@ use std::ops::Bound::Excluded;
 use either::{Left, Right};
 use itertools::Itertools;
 use miette::Result;
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
 
 use crate::data::aggr::Aggregation;
 use crate::data::tuple::Tuple;
@@ -25,12 +27,123 @@ use crate::data::value::DataValue;
 /// The public interface is used in custom implementations of algorithms/utilities.
 ///
 /// Writes accumulate in `pending` (O(1) Vec push). At `wrap()` time, `pending` is
-/// sorted and drained into `inner` (BTreeMap) so range scans see consistent sorted
-/// order. After `wrap()`, `pending` is always empty.
+/// sorted and moved into `inner` so range scans see consistent sorted order. After `wrap()`, `pending` is always empty.
 #[derive(Default, Debug)]
 pub struct RegularTempStore {
-    inner: BTreeMap<Tuple, bool>,
+    inner: SortedRows,
     pending: Vec<(Tuple, bool)>,
+}
+
+/// Rows in ascending order, each with its `skip` flag.
+#[derive(Debug)]
+pub(crate) enum SortedRows {
+    /// Most stores are written once, and then a list is the fastest to build and to read.
+    List(Vec<(Tuple, bool)>),
+    /// Allows more rows to be added.
+    Tree(BTreeMap<Tuple, bool>),
+}
+
+impl Default for SortedRows {
+    fn default() -> Self {
+        SortedRows::List(vec![])
+    }
+}
+
+impl SortedRows {
+    /// Of equal rows, the first one stays, with the last flag, as with inserts into a map.
+    fn from_unsorted(mut rows: Vec<(Tuple, bool)>) -> Self {
+        if !is_strictly_ascending(&rows) {
+            // Must be stable.
+            #[cfg(feature = "rayon")]
+            rows.par_sort_by(|(a, _), (b, _)| a.cmp(b));
+            #[cfg(not(feature = "rayon"))]
+            rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+            rows.dedup_by(|later, first| {
+                let is_same = later.0.cmp(&first.0).is_eq();
+                if is_same {
+                    first.1 = later.1;
+                }
+                is_same
+            });
+        }
+        SortedRows::List(rows)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            SortedRows::List(rows) => rows.is_empty(),
+            SortedRows::Tree(rows) => rows.is_empty(),
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    fn len(&self) -> usize {
+        match self {
+            SortedRows::List(rows) => rows.len(),
+            SortedRows::Tree(rows) => rows.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &[DataValue]) -> Option<&Tuple> {
+        match self {
+            SortedRows::List(rows) => {
+                let at = rows.binary_search_by(|(row, _)| row.as_slice().cmp(key));
+                at.ok().map(|at| &rows[at].0)
+            }
+            SortedRows::Tree(rows) => rows.get_key_value(key).map(|(row, _)| row),
+        }
+    }
+
+    fn range(
+        &self,
+        lower: &Tuple,
+        upper: &Tuple,
+        upper_inclusive: bool,
+    ) -> impl Iterator<Item = (&Tuple, &bool)> {
+        match self {
+            SortedRows::List(rows) => {
+                let start = rows.partition_point(|(row, _)| row < lower);
+                let rows = &rows[start..];
+                let end = rows
+                    .partition_point(|(row, _)| row < upper || (upper_inclusive && row == upper));
+                Left(rows[..end].iter().map(|(row, skip)| (row, skip)))
+            }
+            SortedRows::Tree(rows) => {
+                let upper = if upper_inclusive {
+                    Included(upper)
+                } else {
+                    Excluded(upper)
+                };
+                Right(rows.range::<Tuple, _>((Included(lower), upper)))
+            }
+        }
+    }
+
+    fn tree(&mut self) -> &mut BTreeMap<Tuple, bool> {
+        if let SortedRows::List(rows) = self {
+            *self = SortedRows::Tree(std::mem::take(rows).into_iter().collect());
+        }
+        match self {
+            SortedRows::Tree(rows) => rows,
+            SortedRows::List(_) => unreachable!(),
+        }
+    }
+
+    fn into_rows(self) -> impl Iterator<Item = (Tuple, bool)> {
+        match self {
+            SortedRows::List(rows) => Left(rows.into_iter()),
+            SortedRows::Tree(rows) => Right(rows.into_iter()),
+        }
+    }
+}
+
+fn is_strictly_ascending(rows: &[(Tuple, bool)]) -> bool {
+    let is_ascending = |pair: &[(Tuple, bool)]| pair[0].0.cmp(&pair[1].0).is_lt();
+    #[cfg(feature = "rayon")]
+    if rows.len() > 4096 {
+        return rows.par_windows(2).all(is_ascending);
+    }
+    rows.windows(2).all(is_ascending)
 }
 
 const EMPTY_TUPLE: Tuple = Tuple::new_const();
@@ -47,16 +160,19 @@ impl RegularTempStore {
         if self.pending.is_empty() {
             return;
         }
-        // Stable sort preserves insertion order within equal keys so that
-        // later put_with_skip() overwrites earlier put() for the same tuple,
-        // matching BTreeMap::insert() semantics (last write wins).
-        self.pending.sort_by(|(a, _), (b, _)| a.cmp(b));
-        self.inner.extend(self.pending.drain(..));
+        // Later puts of an equal tuple overwrite earlier ones, so that put_with_skip() after put()
+        // has an effect.
+        let pending = std::mem::take(&mut self.pending);
+        if self.inner.is_empty() {
+            self.inner = SortedRows::from_unsorted(pending);
+        } else {
+            self.inner.tree().extend(pending);
+        }
     }
 
     /// Tests if a key already exists in the store.
     pub fn exists(&self, key: &[DataValue]) -> bool {
-        if self.inner.contains_key(key) {
+        if self.inner.get(key).is_some() {
             return true;
         }
         // During the write phase (before commit_pending), check the buffer.
@@ -75,14 +191,8 @@ impl RegularTempStore {
             self.pending.is_empty(),
             "range_iter called with uncommitted pending writes"
         );
-        let lower_bound = Included(lower.clone());
-        let upper_bound = if upper_inclusive {
-            Included(upper.clone())
-        } else {
-            Excluded(upper.clone())
-        };
         self.inner
-            .range((lower_bound, upper_bound))
+            .range(lower, upper, upper_inclusive)
             .map(|(t, skip)| TupleInIter(t, EMPTY_TUPLE_REF, *skip))
     }
     /// Add a tuple to the store
@@ -107,7 +217,7 @@ impl RegularTempStore {
             new.pending.is_empty(),
             "merge_in: new.pending must be empty (wrap not called)"
         );
-        prev.inner.clear();
+        prev.inner = Default::default();
         if new.inner.is_empty() {
             return false;
         }
@@ -115,10 +225,12 @@ impl RegularTempStore {
             mem::swap(&mut new, self);
             return true;
         }
-        for (k, v) in new.inner {
-            match self.inner.entry(k) {
+        let total = self.inner.tree();
+        let mut added = vec![];
+        for (k, v) in new.inner.into_rows() {
+            match total.entry(k) {
                 Entry::Vacant(ent) => {
-                    prev.inner.insert(ent.key().clone(), v);
+                    added.push((ent.key().clone(), v));
                     ent.insert(v);
                 }
                 Entry::Occupied(mut ent) => {
@@ -126,6 +238,7 @@ impl RegularTempStore {
                 }
             }
         }
+        prev.inner = SortedRows::List(added);
         false
     }
 }
@@ -330,6 +443,27 @@ impl EpochStore {
             _ => unreachable!(),
         }
         Ok(())
+    }
+    /// Whether it takes noticeable time to free this.
+    #[cfg(feature = "rayon")]
+    pub(crate) fn has_many_rows(&self) -> bool {
+        let rows = match &self.total {
+            TempStore::Normal(total) => total.inner.len(),
+            TempStore::MeetAggr(total) => total.inner.len(),
+        };
+        rows > 10_000
+    }
+    /// The rows of the store, or of its last step, unless they are kept in parts.
+    pub(crate) fn whole_rows(&self, delta: bool) -> Option<&SortedRows> {
+        let store = if delta && !self.use_total_for_delta {
+            &self.delta
+        } else {
+            &self.total
+        };
+        match store {
+            TempStore::Normal(rows) => Some(&rows.inner),
+            TempStore::MeetAggr(_) => None,
+        }
     }
     pub(crate) fn has_delta(&self) -> bool {
         if self.use_total_for_delta {
