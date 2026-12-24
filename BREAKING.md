@@ -2,7 +2,7 @@
 
 This document tracks breaking changes and migration requirements for users of the CozoDB-redux fork.
 
-## Unreleased
+## v0.9.0-redux — no storage break
 
 * **`default-features = false` drops named timezones.** `format_timestamp(ts, 'Asia/Tokyo')` returns an error unless the new `timezone` feature is enabled. It is on by default, and in `cozo-bin` and all language bindings. `format_timestamp(ts)` is unaffected.
 * **SQLite write transactions lock at the start.** With several processes on one file, a write transaction (including a multi-statement one that only reads so far) now blocks other writers from its first moment, not from its first write. Conflicts wait up to five seconds before returning `database is locked`.
@@ -10,6 +10,7 @@ This document tracks breaking changes and migration requirements for users of th
 * **The Node.js binding (`cozo-lib-nodejs`) is removed.** This fork never published it. The last commit with it is `c762e717`. The npm package `cozo-node` is upstream's and is not affected.
 * **SQLite files are read through a memory map** on 64-bit systems. If the disk fails while a page is read, the process can crash where it returned an error before. The file on disk is not at risk: nothing is written through the map.
 * **A query can open up to eight more connections to a SQLite file**, and as many threads, while it reads a long range. They stay open for the next query, like the first one. They only read, and never wait for a lock.
+* **Joins that look up rows one by one hold the shared lock on a SQLite file until they end**, where they could release it for moments before. Another process that wants to commit waits that long, up to its own busy timeout.
 * **`StoreTx` has two new methods**, `range_scan_map` and `read_lock`. Both have defaults, so other implementations compile unchanged.
 * `range_count` of the fjall, RocksDB (`storage-new-rocksdb`) and TiKV engines returns a read error instead of a count that is too low.
 

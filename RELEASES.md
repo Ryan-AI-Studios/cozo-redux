@@ -1,6 +1,8 @@
 # CozoDB-redux Release Notes
 
-## Unreleased
+## v0.9.0-redux
+
+Tracks **030** and **031**, dependency and SQLite fixes. The middle number goes up because of the changes listed in [BREAKING.md](BREAKING.md).
 
 No on-disk format change, no CozoScript change.
 
