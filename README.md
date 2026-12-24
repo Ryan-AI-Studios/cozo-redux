@@ -5,7 +5,7 @@
 
 <img src="static/logo_c.png" width="200" height="175" alt="Logo">
 
-[![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/Ryan-AI-Studios/cozo-redux/build.yml?branch=main)](https://github.com/Ryan-AI-Studios/cozo-redux/actions/workflows/build.yml)
+[![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/Ryan-AI-Studios/cozo-redux/ci.yml?branch=main)](https://github.com/Ryan-AI-Studios/cozo-redux/actions/workflows/ci.yml)
 [![GitHub](https://img.shields.io/github/license/Ryan-AI-Studios/cozo-redux)](https://github.com/Ryan-AI-Studios/cozo-redux/blob/main/LICENSE.txt)
 [![GitHub last commit](https://img.shields.io/github/last-commit/Ryan-AI-Studios/cozo-redux)](https://github.com/Ryan-AI-Studios/cozo-redux/commits/main)
 
@@ -21,43 +21,24 @@
 6. [Links](#Links)
 7. [Licensing and contributing](#Licensing-and-contributing)
 
-## 🎉🎉🎉 New versions 🎉🎉🎉
+## New in 0.9.0
 
-Version v0.7: after HNSW vector search from 0.6, in 0.7 we bring to you MinHash-LSH for near-duplicate search, full-text
-search, Json value support and more! See [here](https://docs.cozodb.org/en/latest/releases/v0.7.html) for more details.
+Much faster on SQLite, with the same file format and the same CozoScript. Measured on a copy of a real store
+(12,548 vectors of 768 dimensions, 340,921 edges) on Windows, before and after tracks 030 and 031:
 
----
+| Statement | Before | 0.9.0 |
+|---|---:|---:|
+| `::hnsw create` | 346.8 s | 2.8 s |
+| Vector search, nearest 100 | 227 ms | 10 ms |
+| `CommunityDetectionLouvain` | 63.6 s | 0.4 s |
+| `PageRank` | 2,100 ms | 140 ms |
+| Counting all edges | 716 ms | 10 ms |
 
-Version v0.6 released! This version brings vector search with HNSW indices inside Datalog, which can be integrated
-seamlessly with powerful features like ad-hoc joins, recursive Datalog and classical whole-graph algorithms. This
-significantly expanded the horizon of possibilities of CozoDB.
+Vector search on indexes of up to about `500 * ef` vectors is now exact. Before upgrading, read
+[BREAKING.md](BREAKING.md). All changes are in [RELEASES.md](RELEASES.md).
 
-Highlights:
-
-* You can now create HNSW (hierarchical navigable small world) indices on relations containing vectors.
-* You can create multiple HNSW indices for the same relation by specifying filters dictating which rows should be
-  indexed, or which vector(s) should be indexed for each row if the row contains multiple vectors.
-* The vector search functionality is integrated within Datalog, meaning that you can use vectors (either explicitly
-  given or coming from another relation) as pivots to perform unification into the indexed relations (roughly equivalent
-  to table joins in SQL).
-* Unification with vector search is semantically no different from regular unification, meaning that you can even use
-  vector search in recursive Datalog, enabling extremely complex query logic.
-* The HNSW index is no more than a hierarchy of proximity graphs. As an open, competent graph database, CozoDB exposes
-  these graphs to the end user to be used as regular graphs in your query, so that all the usual techniques for dealing
-  with them can now be applied, especially: community detection and other classical whole-graph algorithms.
-* As with all mutations in CozoDB, the index is protected from corruption in the face of concurrent writes by using
-  Multi-Version Concurrency Control (MVCC), and you can use multi-statement transactions for complex workflows.
-* The index resides on disk as a regular relation (unless you use the purely in-memory storage option, of course).
-  During querying, close to the absolute minimum amount of memory is used, and memory is freed as soon as the processing
-  is done (thanks to Rust's RAII), so it can run on memory-constrained systems.
-* The HNSW functionality is available for CozoDB on all platforms: in the server as a standalone service, in your
-  Python, NodeJS, or Clojure programs om embedded or client mode, on your phone in embedded mode, even in the browser
-  with the WASM backend.
-* HNSW vector search in CozoDB is performant: we have optimized the index to the point where basic vector operations
-  themselves have become a limiting factor (along with memcpy), and we are constantly finding ways to improve our new
-  implementation of the HNSW algorithm further.
-
-See [here](https://docs.cozodb.org/en/latest/releases/v0.6.html) for more details.
+HNSW vector search came with upstream [v0.6](https://docs.cozodb.org/en/latest/releases/v0.6.html). MinHash-LSH,
+full-text search and JSON values came with upstream [v0.7](https://docs.cozodb.org/en/latest/releases/v0.7.html).
 
 ## What changed in this fork
 
@@ -70,10 +51,12 @@ This fork is actively maintained for production use. Key changes since upstream:
 * **HNSW Predicate Filtering** — in-loop predicate filtering with biased traversal and `ef` expansion (Track 011).
 * **Product Quantization** — `::hnsw train_pq` for codebook training, vector encoding, and approximate distance search (Track 012). L2-only train, centroid `1..=256`, exact re-rank (Track 027).
 * **Search Performance** — parallel FTS sort and batched HNSW distance computation (Track 009); chunked parallel parent-tuple k-NN on concurrent-read-safe backends (Track 029; SQLite sequential).
-* **HNSW create cache** — one `VectorCache` for the whole `::hnsw create` (Track 023).
+* **In-memory HNSW build** — `::hnsw create` builds the index in memory and then writes it (Track 030).
+* **Exact vector search** — compares the query with every row when that is cheaper than following the index (Track 030).
+* **Parallel SQLite reads** — long scans use up to eight connections, counts do not read rows, and unused columns are not decoded (Track 031).
 * **Dependency Modernization** — `lz4_flex`, `tokio`, `web-time`, `postcard`, fjall, pyo3 0.29, tikv-client 0.4, and security tooling (Tracks 001–005, 015–020).
 
-CozoScript `::hnsw create` and default exact-L2 search stay compatible. **0.8.1-redux** replaced `sled` with `fjall` (incompatible on-disk format) and upgraded pyo3 / tikv-client — see [BREAKING.md](BREAKING.md). **0.8.2-redux** has no further storage-format break; notes are in [RELEASES.md](RELEASES.md).
+CozoScript `::hnsw create` and default exact-L2 search stay compatible. **0.8.1-redux** replaced `sled` with `fjall` (incompatible on-disk format) and upgraded pyo3 / tikv-client — see [BREAKING.md](BREAKING.md). **0.8.2-redux** and **0.9.0-redux** have no further storage-format break; notes are in [RELEASES.md](RELEASES.md).
 
 ## Introduction
 
@@ -240,7 +223,7 @@ What is the shortest path between `FRA` and `YPO`, by actual distance travelled?
 
 ```
 start[] <- [['FRA']]
-end[] <- [['YPO]]
+end[] <- [['YPO']]
 ?[src, dst, distance, path] <~ ShortestPathDijkstra(*route[], start[], end[])
 ```
 
@@ -269,7 +252,16 @@ CozoDB attempts to provide nice error messages when you make mistakes:
 We suggest that you [try out](#Getting-started) CozoDB before you install it in your environment.
 
 How you install CozoDB depends on which environment you want to use it in.
-Follow the links in the table below:
+This fork is not published to crates.io or other package registries. In Rust, use it as a git dependency:
+
+```toml
+cozo = { git = "https://github.com/Ryan-AI-Studios/cozo-redux", rev = "511528753686bef4d8b5d95e7f9f31f51ea395bb", default-features = false, features = ["storage-sqlite", "storage-sqlite-src", "graph-algo", "rayon"] }
+```
+
+Leave out `storage-sqlite-src` if your program already links SQLite in another way.
+
+Links in the table below that lead to other repositories, and to docs.rs, are for upstream CozoDB or third-party
+projects, without the changes of this fork. The others are the sources in this repository:
 
 | Language/Environment                                     | Official platform support                                                                                               | Storage |
 |----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|---------|
