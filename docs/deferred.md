@@ -42,7 +42,8 @@ None open. D-HYG-01 (uncommitted post-Codex remediations) closed when those chan
 | D-030-02 | low | A whole-relation read that needs all columns costs two lookups per row on SQLite | Mostly hidden by track 031 (several connections, key-only reads from the index). A `WITHOUT ROWID` table would avoid the second lookup but changes the on-disk format, which is not worth the risk to existing files. | — |
 | D-030-03 | low | `x in [...]` and constants on later columns still read the whole relation | Only `=` with a string on the first column is moved forward. Since track 031 the read runs on several connections (all links to one target: 1,039 ms to 49 ms). `*rel{col: $x}` with an `::index` on `col` is faster still. | future |
 | D-031-01 | low | Row-by-row joins run on one connection | `*node{id: src}, *edge{source: src}` over all nodes takes 0.76 s on the Ledgerful store. Splitting the left side between connections would help. | future |
-| D-031-02 | low | A filter on the first key column can miss rows with unusual numbers | Older than this fork. `*r{a, b}, a >= 0` leaves out `a = -0.0`, and constants beyond 2^53 or the range of `i64` give a range that is slightly too narrow (`extract_bound` in `data/expr.rs`). | future |
+| D-031-02 | — | A filter on the first key column can miss rows with unusual numbers | **Closed** in 0.9.1. The bounds of a filter now contain every number that the filter treats as equal (`with_equal_numbers` in `data/expr.rs`). | — |
+| D-031-03 | low | Order filters on lists that contain vectors, JSON or validities | `a >= [vec([1])]` on a key column: those types have a different place in the order of the keys than in the order of values, so rows can be missed. Found by reading the code, not seen in use. | future |
 
 ## From the Ledgerful handoff (2026-12-23)
 

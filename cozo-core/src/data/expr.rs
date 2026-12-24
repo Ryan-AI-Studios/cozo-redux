@@ -548,22 +548,14 @@ impl Expr {
                     if let Some(symb) = args[0].get_binding() {
                         if let Some(val) = args[1].get_const() {
                             if target == symb {
-                                let tar_val = match val.get_int() {
-                                    Some(i) => DataValue::from(i),
-                                    None => val.clone(),
-                                };
-                                return Ok(ValueRange::lower_bound(tar_val));
+                                return Ok(ValueRange::lower_bound(val));
                             }
                         }
                     }
                     if let Some(symb) = args[1].get_binding() {
                         if let Some(val) = args[0].get_const() {
                             if target == symb {
-                                let tar_val = match val.get_float() {
-                                    Some(i) => DataValue::from(i),
-                                    None => val.clone(),
-                                };
-                                return Ok(ValueRange::upper_bound(tar_val));
+                                return Ok(ValueRange::upper_bound(val));
                             }
                         }
                     }
@@ -573,24 +565,14 @@ impl Expr {
                     if let Some(symb) = args[0].get_binding() {
                         if let Some(val) = args[1].get_const() {
                             if target == symb {
-                                let tar_val = match val.get_float() {
-                                    Some(i) => DataValue::from(i),
-                                    None => val.clone(),
-                                };
-
-                                return Ok(ValueRange::upper_bound(tar_val));
+                                return Ok(ValueRange::upper_bound(val));
                             }
                         }
                     }
                     if let Some(symb) = args[1].get_binding() {
                         if let Some(val) = args[0].get_const() {
                             if target == symb {
-                                let tar_val = match val.get_int() {
-                                    Some(i) => DataValue::from(i),
-                                    None => val.clone(),
-                                };
-
-                                return Ok(ValueRange::lower_bound(tar_val));
+                                return Ok(ValueRange::lower_bound(val));
                             }
                         }
                     }
@@ -722,17 +704,30 @@ impl ValueRange {
     fn new(lower: DataValue, upper: DataValue) -> Self {
         Self { lower, upper }
     }
-    fn lower_bound(val: DataValue) -> Self {
+    /// Contains every value that is `>= val` to a filter.
+    fn lower_bound(val: &DataValue) -> Self {
         Self {
-            lower: val,
+            lower: with_equal_numbers(val, f64::next_down),
             upper: DataValue::Bot,
         }
     }
-    fn upper_bound(val: DataValue) -> Self {
+    /// Contains every value that is `<= val` to a filter.
+    fn upper_bound(val: &DataValue) -> Self {
         Self {
             lower: DataValue::Null,
-            upper: val,
+            upper: with_equal_numbers(val, f64::next_up),
         }
+    }
+}
+
+/// Filters compare an integer with a float by value, so `-0.0`, `0` and `0.0` are equal, and so
+/// are all large integers that round to the same float. In the order of the keys they are
+/// different numbers next to each other. A bound one step further out has them all on its inside,
+/// and the filter itself removes what does not belong.
+fn with_equal_numbers(val: &DataValue, step: fn(f64) -> f64) -> DataValue {
+    match val {
+        DataValue::Num(n) => DataValue::from(step(n.get_float())),
+        val => val.clone(),
     }
 }
 
