@@ -1,5 +1,13 @@
 # CozoDB-redux Release Notes
 
+## v0.9.1-redux
+
+No on-disk format change, no CozoScript change.
+
+### Fixed
+
+* **A filter on a key column could miss rows with unusual numbers.** `*rel{a, b}, a >= 0` left out a row with `a = -0.0`, although the filter itself accepts it. The same happened with integers beyond 2^53 that were compared with a float, and with floats beyond the range of a 64-bit integer. The bug is older than this fork. Queries can now return rows that were missing before. Stored data was never affected.
+
 ## v0.9.0-redux
 
 Tracks **030** and **031**, dependency and SQLite fixes. The middle number goes up because of the changes listed in [BREAKING.md](BREAKING.md).

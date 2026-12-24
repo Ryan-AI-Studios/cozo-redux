@@ -1549,8 +1549,8 @@ impl StoredRA {
                 Ok(Some(kept.map(|(_, val)| val).collect()))
             })
         });
-        // The bounds are not exact for some numbers, such as -0.0, so they are used only where
-        // `prefix_join` uses them as well.
+        // Only where `prefix_join` uses the bounds as well, so that a filter raises an error for
+        // the same rows.
         let (lower, upper) = if left.is_empty() {
             let keys = &self.bindings[..self.storage.metadata.keys.len()];
             compute_bounds(&self.filters, keys).unwrap_or_default()

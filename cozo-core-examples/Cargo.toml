@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-cozo = { version = "0.9.0", path = "../cozo-core", default-features = false, features = ["timezone"] }
+cozo = { version = "0.9.1", path = "../cozo-core", default-features = false, features = ["timezone"] }
